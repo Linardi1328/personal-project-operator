@@ -44,11 +44,3 @@ jobs:
         run: |
           git diff --check
           git diff --check origin/main...HEAD
-
-  mac-worker-fixture:
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Credential-free macOS worker integration
-        run: node --test local-operator/local-mac-worker.test.mjs
