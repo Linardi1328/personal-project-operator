@@ -91,7 +91,7 @@ Experiment notes worth knowing: literal `/tmp` is **readable under `:minimal`** 
 - The **Codex process itself** is not inside the seatbelt (nesting `sandbox-exec` is not possible). In-process tools such as `apply_patch` are confined only by Codex's own write-root enforcement. Mitigations: dangerous in-process features disabled, `--ignore-user-config/--ignore-rules`, all agent output re-verified, and canary/source hashes compared before and after. This is a trust assumption on a pinned, OpenAI-signed binary.
 - The credential file is read by the Codex process under the owner's uid; separation is *from model-controlled commands*, not from the Codex binary.
 - Profile enforcement for `codex exec` is proven via `codex sandbox -P` (same policy generator) and by argv acceptance; the live smoke run is where end-to-end enforcement inside `exec` is observed.
-- Descendants that call `setsid` can leave the task process group. A lingering group is detected and killed (outcome `uncertain`, never success); an escaped session is not detectable here.
+- Descendants that call `setsid` leave the task process group, so group state alone proves nothing. After the group is gone the worker scans for any other process holding the task's private run directory (`lsof +D`, cwd or open file), kills it (task-owned by evidence), and reports `uncertain` (`PROCESSES_REMAIN_IN_WORKSPACE`). A process that keeps no cwd/fd in the run directory, or a missing `lsof` (fails closed on macOS), is a residual gap; the strongest fix is a dedicated per-task OS user, which this first slice does not have. Changed files are captured once through `O_NOFOLLOW` handles (parent directory re-resolved, regular file, link count 1, size capped) and hashed/copied/blob-verified from the same bytes, so a post-walk symlink swap by a surviving process cannot redirect the copy.
 - Permission profiles are a beta Codex feature; re-verify on every Codex upgrade (the version is pinned and a new release requires a new review).
 
 ## Credential arrangement (owner-provisioned, not done by this PR)
@@ -106,7 +106,7 @@ Use a **dedicated** `CODEX_HOME` outside the repository and worker state, create
 | Timeout, output flood, nonzero exit, quota (`AGENT_USAGE_LIMIT`), auth (`AGENT_AUTH_FAILURE`) | `failed` + code | never automatic |
 | Pause marker / cancel marker / abort signal | `paused` / `cancelled`, process group killed and verified gone | never automatic |
 | Agent exits 0 but no/invalid change, out-of-scope, git-control path, symlink/special file, branch moved | `failed`, no commit, no ref | never automatic |
-| Descendants left running, termination unverifiable, candidate fails re-verification, journal unreadable | `uncertain` | **never** |
+| Descendants left running (in or out of the process group), termination unverifiable, candidate fails re-verification, journal unreadable | `uncertain` | **never** |
 | Worker crash (incl. `SIGKILL`) with incomplete journal | next `run` is denied `RECOVERY_REQUIRED`/`WORKER_BUSY`; `recover` kills **only** a process proven task-owned (pid + start token + cwd) and marks the task `uncertain` | **never** |
 | Lost acknowledgment | terminal journal persisted before return; re-submission returns the stored result with `replayed: true` and does not re-run | n/a |
 

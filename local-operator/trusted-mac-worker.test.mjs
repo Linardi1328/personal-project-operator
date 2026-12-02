@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { spawn, spawnSync } from "node:child_process"
 import { createHash, generateKeyPairSync, randomBytes, sign as cryptoSign } from "node:crypto"
 import {
-  chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
+  chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
   realpathSync, rmSync, symlinkSync, writeFileSync
 } from "node:fs"
 import { tmpdir } from "node:os"
@@ -17,6 +17,7 @@ import {
   SimulatedWorkerCrash,
   WORKER_AUTHORITY,
   workerStableStringify,
+  readWorkspaceFileSafely,
   buildCodexExecArgv,
   buildCodexPermissionArgs,
   recoverTrustedMacWorker,
@@ -80,6 +81,14 @@ if (args[0] === "--version") { console.log(${JSON.stringify(versionLine)}); proc
   else if (scenario === "slow-edit") { await new Promise((r) => setTimeout(r, 1200)); edit() }
   else if (scenario === "flood") { for (;;) { process.stdout.write("x".repeat(4096) + "\\n"); await new Promise((r) => setTimeout(r, 1)) } }
   else if (scenario === "orphan") { edit(); spawn("/bin/sleep", ["60"], { stdio: "ignore" }).unref(); await new Promise((r) => setTimeout(r, 100)) }
+  else if (scenario === "escape") {
+    edit()
+    // detached => new session and process group: invisible to a process-group check, but its cwd is the task workspace.
+    const escaped = spawn("/bin/sleep", ["60"], { stdio: "ignore", detached: true })
+    escaped.unref()
+    console.log(JSON.stringify({ type: "fake.escaped", pid: escaped.pid }))
+    await new Promise((r) => setTimeout(r, 200))
+  }
   else if (scenario === "secret-echo") { edit(); console.log("token: sk-live-abcdefghijklmnop Bearer abcdefghijklmnop12345") }
   process.exit(0)
 })()
@@ -636,6 +645,24 @@ describe("trusted Mac worker: supervision, limits and termination", () => {
     assert.equal(fixture.invocations().length, 1, "an uncertain outcome must not be re-executed")
   })
 
+  test("a descendant that escapes the process group is found by its workspace hold, killed, and the task is uncertain", async () => {
+    const fixture = setup()
+    const built = fixture.assignment({ scenario: "escape" })
+    const result = await runTrustedMacWorkerOnce(built.assignment, fixture.trust)
+    const escaped = evidenceLines(fixture, built.request.requestId).find((line) => line.type === "fake.escaped")
+    try {
+      assert.ok(escaped && Number.isInteger(escaped.pid))
+      assert.equal(result.outcome, "uncertain", JSON.stringify(result))
+      assert.equal(result.code, "PROCESSES_REMAIN_IN_WORKSPACE")
+      assert.equal(result.candidate, null)
+      assert.equal(result.process.escapedProcessesKilled >= 1, true)
+      assert.equal(processAlive(escaped.pid), false, "the escaped descendant must be killed")
+      assert.equal(git(fixture.repo, "for-each-ref", "refs/ppo-worker"), "")
+    } finally {
+      if (escaped) { try { process.kill(escaped.pid, "SIGKILL") } catch { /* gone */ } }
+    }
+  })
+
   test("classifies quota and authentication failures without a candidate", async () => {
     for (const [scenario, code] of [["quota", "AGENT_USAGE_LIMIT"], ["auth", "AGENT_AUTH_FAILURE"], ["panic", "AGENT_NONZERO_EXIT"]]) {
       const fixture = setup()
@@ -722,6 +749,41 @@ describe("trusted Mac worker: independent verification of agent output", () => {
     const result = await runTrustedMacWorkerOnce(built.assignment, fixture.trust)
     assert.equal(result.outcome, "succeeded", JSON.stringify(result))
     assert.deepEqual(result.candidate.changedPaths, ["src/app.js", "src/extra.js"])
+  })
+})
+
+describe("trusted Mac worker: no-follow capture of agent-written files", () => {
+  function workspace() {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "ppo-worker-read-")))
+    roots.push(root)
+    mkdirSync(join(root, "ws/src"), { recursive: true })
+    return root
+  }
+
+  test("reads a regular file and reports its bytes and exec bit", async () => {
+    const root = workspace()
+    writeFileSync(join(root, "ws/src/a.js"), "ok\n", { mode: 0o755 })
+    const read = await readWorkspaceFileSafely(join(root, "ws"), "src/a.js", 1024)
+    assert.equal(read.buffer.toString(), "ok\n")
+    assert.equal(read.executable, true)
+  })
+
+  test("refuses a final-component symlink, a swapped parent directory, a hardlink and an oversized file", async () => {
+    const root = workspace()
+    writeFileSync(join(root, "secret.txt"), "DECOY-SECRET\n")
+    symlinkSync(join(root, "secret.txt"), join(root, "ws/src/link.js"))
+    await assert.rejects(readWorkspaceFileSafely(join(root, "ws"), "src/link.js", 1024), { code: "WORKSPACE_CHANGED_DURING_VERIFICATION" })
+
+    mkdirSync(join(root, "elsewhere"))
+    writeFileSync(join(root, "elsewhere/a.js"), "from elsewhere\n")
+    symlinkSync(join(root, "elsewhere"), join(root, "ws/swapped"))
+    await assert.rejects(readWorkspaceFileSafely(join(root, "ws"), "swapped/a.js", 1024), { code: "WORKSPACE_CHANGED_DURING_VERIFICATION" })
+
+    linkSync(join(root, "secret.txt"), join(root, "ws/src/hard.js"))
+    await assert.rejects(readWorkspaceFileSafely(join(root, "ws"), "src/hard.js", 1024), { code: "UNSAFE_FILE_TYPE_CHANGE" })
+
+    writeFileSync(join(root, "ws/src/big.js"), "x".repeat(2048))
+    await assert.rejects(readWorkspaceFileSafely(join(root, "ws"), "src/big.js", 1024), { code: "UNSAFE_FILE_TYPE_CHANGE" })
   })
 })
 

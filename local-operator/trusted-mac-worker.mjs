@@ -19,8 +19,10 @@ import {
   rename,
   rm,
   stat,
-  unlink
+  unlink,
+  writeFile
 } from "node:fs/promises"
+import { existsSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from "node:path"
 import { promisify } from "node:util"
@@ -550,6 +552,39 @@ async function walkTree(root, limits, { skipTopLevel = [] } = {}) {
   return entries
 }
 
+/**
+ * Read one regular file from the agent-writable workspace without ever
+ * following a symlink or trusting a path that was walked earlier: the parent
+ * directory must still resolve to its expected location, the final component is
+ * opened with O_NOFOLLOW, and the type, link count and size are checked on the
+ * open handle. Callers use the returned bytes for hashing AND copying, so the
+ * bytes committed are exactly the bytes verified.
+ */
+export async function readWorkspaceFileSafely(workspaceRoot, relPath, maxBytes) {
+  const rootReal = await realpath(workspaceRoot)
+  const parentRel = dirname(relPath)
+  const parentReal = await realpath(join(workspaceRoot, parentRel)).catch(() => null)
+  if (parentReal !== (parentRel === "." ? rootReal : join(rootReal, parentRel))) {
+    deny("WORKSPACE_CHANGED_DURING_VERIFICATION")
+  }
+  let handle
+  try {
+    handle = await open(join(workspaceRoot, relPath), fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW)
+  } catch {
+    deny("WORKSPACE_CHANGED_DURING_VERIFICATION")
+  }
+  try {
+    const info = await handle.stat()
+    if (!info.isFile() || info.nlink !== 1 || info.size > maxBytes) {
+      deny("UNSAFE_FILE_TYPE_CHANGE")
+    }
+    const buffer = await handle.readFile()
+    return { buffer, executable: (info.mode & 0o111) !== 0 }
+  } finally {
+    await handle.close()
+  }
+}
+
 function entriesEqual(a, b) {
   return a.type === b.type && a.sha256 === b.sha256 && a.executable === b.executable && a.oversized === b.oversized
 }
@@ -638,6 +673,48 @@ async function terminateGroup(pgid) {
     }
   }
   return { gone: !groupAlive(pgid), escalated }
+}
+
+/**
+ * After the agent's process group is gone, find any OTHER process still holding
+ * the task's private run directory (cwd or open file). A descendant can leave
+ * the process group (new session), so group state alone proves nothing. Such a
+ * process is task-owned by evidence (its cwd/fds are inside this task's private
+ * directory); it is killed and the task is reported uncertain.
+ */
+async function killRunDirectoryHolders(runDir) {
+  const lsof = ["/usr/sbin/lsof", "/usr/bin/lsof"].find((candidate) => existsSync(candidate))
+  if (!lsof) {
+    return { scan: "unavailable", killed: [], unverified: process.platform === "darwin" }
+  }
+  const list = async () => {
+    try {
+      const { stdout } = await execFileAsync(lsof, ["-nP", "-F", "p", "+D", runDir], {
+        env: { PATH: "/usr/bin:/bin:/usr/sbin", LC_ALL: "C" }, timeout: 20000, encoding: "utf8"
+      })
+      return stdout
+    } catch (error) {
+      // lsof exits 1 when nothing matches; anything else is an unusable scan.
+      if (error?.code === 1 && !String(error.stdout ?? "").trim()) return ""
+      if (error?.code === 1) return String(error.stdout)
+      return null
+    }
+  }
+  const holders = (output) => [...new Set(output.split("\n").filter((line) => /^p\d+$/u.test(line)).map((line) => Number(line.slice(1))))]
+    .filter((pid) => pid !== process.pid)
+  let output = await list()
+  if (output === null) return { scan: "failed", killed: [], unverified: true }
+  const killed = []
+  for (let round = 0; round < 3 && holders(output).length > 0; round += 1) {
+    for (const pid of holders(output)) {
+      killed.push(pid)
+      try { process.kill(pid, "SIGKILL") } catch { /* already gone */ }
+    }
+    await sleep(200)
+    output = await list()
+    if (output === null) return { scan: "failed", killed, unverified: true }
+  }
+  return { scan: "lsof", killed, unverified: holders(output).length > 0 }
 }
 
 function classifyAgentFailure(text) {
@@ -1200,8 +1277,24 @@ async function executeTask(context) {
     return { ...common, outcome: "failed", code: "OUT_OF_SCOPE_CHANGE", isolation: await isolationFor() }
   }
 
-  // Apply the verified delta into the trusted worktree, then commit there.
+  // Capture every changed file's bytes ONCE through a no-follow handle and
+  // require them to match what the tree walk verified, before touching the
+  // trusted worktree. Everything below uses these buffers, never the path again.
   const changedPaths = fileChanges.map((change) => change.path)
+  const capturedBytes = new Map()
+  try {
+    for (const change of fileChanges.filter((entry) => entry.change !== "deleted")) {
+      const captured = await readWorkspaceFileSafely(paths.workspace, change.path, trust.limits.maxFileBytes)
+      if (sha256(captured.buffer) !== change.entry.sha256 || captured.executable !== change.entry.executable) {
+        deny("WORKSPACE_CHANGED_DURING_VERIFICATION")
+      }
+      capturedBytes.set(change.path, captured.buffer)
+    }
+  } catch (error) {
+    return { ...common, outcome: "failed", code: error?.code ?? "WORKSPACE_CHANGED_DURING_VERIFICATION", isolation: await isolationFor() }
+  }
+
+  // Apply the verified delta into the trusted worktree, then commit there.
   for (const change of fileChanges) {
     const target = join(paths.worktree, change.path)
     if (!insidePath(paths.worktree, resolvePath(target))) {
@@ -1211,7 +1304,8 @@ async function executeTask(context) {
       await rm(target, { force: true, recursive: true })
     } else {
       await mkdir(dirname(target), { recursive: true })
-      await copyFile(join(paths.workspace, change.path), target)
+      await rm(target, { force: true })
+      await writeFile(target, capturedBytes.get(change.path), { flag: "wx" })
       await chmod(target, change.entry.executable ? 0o755 : 0o644)
     }
   }
@@ -1229,7 +1323,7 @@ async function executeTask(context) {
   const raw = (await git(paths.worktree, ["diff-tree", "-r", "--raw", "--no-renames", "-z", "--no-abbrev", request.headSha, candidateSha])) ?? ""
   const expectedBlobs = new Map()
   for (const change of fileChanges.filter((entry) => entry.change !== "deleted")) {
-    const blob = (await git(paths.worktree, ["hash-object", "--no-filters", "--", join(paths.workspace, change.path)])).trim()
+    const blob = (await git(paths.worktree, ["hash-object", "--no-filters", "--stdin"], { input: capturedBytes.get(change.path) })).trim()
     expectedBlobs.set(change.path, blob)
   }
   const verified = verifyCandidateDiff(raw, fileChanges, expectedBlobs)
@@ -1477,7 +1571,10 @@ async function superviseAgent(context) {
   evidence.outputBytes = totalBytes
   evidence.truncated = evidence.truncated || totalBytes > authorization.maxOutputBytes
 
-  if (!termination.gone) {
+  const stragglers = await killRunDirectoryHolders(paths.runDir)
+  processReport.descendantScan = stragglers.scan
+  if (stragglers.killed.length > 0) processReport.escapedProcessesKilled = stragglers.killed.length
+  if (!termination.gone || stragglers.unverified) {
     return {
       processReport: { ...processReport, termination: "unverified" },
       evidence,
@@ -1490,9 +1587,9 @@ async function superviseAgent(context) {
   if (stop) {
     return { processReport, evidence, terminal: stop }
   }
-  if (lingering) {
+  if (lingering || stragglers.killed.length > 0) {
     // Work left descendants running after the agent exited: do not trust it.
-    return { processReport, evidence, terminal: { outcome: "uncertain", code: "AGENT_LEFT_PROCESSES" } }
+    return { processReport, evidence, terminal: { outcome: "uncertain", code: stragglers.killed.length > 0 && !lingering ? "PROCESSES_REMAIN_IN_WORKSPACE" : "AGENT_LEFT_PROCESSES" } }
   }
   return {
     processReport,
