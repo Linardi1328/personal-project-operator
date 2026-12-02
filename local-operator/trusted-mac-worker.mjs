@@ -541,6 +541,8 @@ async function walkTree(root, limits, { skipTopLevel = [] } = {}) {
           type: "file",
           size: info.size,
           executable: (info.mode & 0o111) !== 0,
+          dev: info.dev,
+          ino: info.ino,
           sha256: sha256(await readFile(absolute))
         })
       } else {
@@ -560,7 +562,7 @@ async function walkTree(root, limits, { skipTopLevel = [] } = {}) {
  * open handle. Callers use the returned bytes for hashing AND copying, so the
  * bytes committed are exactly the bytes verified.
  */
-export async function readWorkspaceFileSafely(workspaceRoot, relPath, maxBytes) {
+export async function readWorkspaceFileSafely(workspaceRoot, relPath, maxBytes, expectedIdentity = null) {
   const rootReal = await realpath(workspaceRoot)
   const parentRel = dirname(relPath)
   const parentReal = await realpath(join(workspaceRoot, parentRel)).catch(() => null)
@@ -577,6 +579,12 @@ export async function readWorkspaceFileSafely(workspaceRoot, relPath, maxBytes) 
     const info = await handle.stat()
     if (!info.isFile() || info.nlink !== 1 || info.size > maxBytes) {
       deny("UNSAFE_FILE_TYPE_CHANGE")
+    }
+    // Pin the file by identity, not path: a parent swapped between the checks
+    // above and this open can only expose a different file (different inode),
+    // and link count 1 rules out a hardlink to the same inode.
+    if (expectedIdentity && (info.dev !== expectedIdentity.dev || info.ino !== expectedIdentity.ino)) {
+      deny("WORKSPACE_CHANGED_DURING_VERIFICATION")
     }
     const buffer = await handle.readFile()
     return { buffer, executable: (info.mode & 0o111) !== 0 }
@@ -1284,7 +1292,7 @@ async function executeTask(context) {
   const capturedBytes = new Map()
   try {
     for (const change of fileChanges.filter((entry) => entry.change !== "deleted")) {
-      const captured = await readWorkspaceFileSafely(paths.workspace, change.path, trust.limits.maxFileBytes)
+      const captured = await readWorkspaceFileSafely(paths.workspace, change.path, trust.limits.maxFileBytes, { dev: change.entry.dev, ino: change.entry.ino })
       if (sha256(captured.buffer) !== change.entry.sha256 || captured.executable !== change.entry.executable) {
         deny("WORKSPACE_CHANGED_DURING_VERIFICATION")
       }

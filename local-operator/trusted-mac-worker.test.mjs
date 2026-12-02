@@ -768,6 +768,19 @@ describe("trusted Mac worker: no-follow capture of agent-written files", () => {
     assert.equal(read.executable, true)
   })
 
+  test("pins file identity: a different file at the same path (parent swapped after the walk) is refused", async () => {
+    const root = workspace()
+    writeFileSync(join(root, "ws/src/a.js"), "walked\n")
+    const walked = lstatSync(join(root, "ws/src/a.js"))
+    const identity = { dev: walked.dev, ino: walked.ino }
+    assert.equal((await readWorkspaceFileSafely(join(root, "ws"), "src/a.js", 1024, identity)).buffer.toString(), "walked\n")
+    // Simulate a surviving process replacing the file/dir with look-alike content after verification.
+    rmSync(join(root, "ws/src"), { recursive: true })
+    mkdirSync(join(root, "ws/src"))
+    writeFileSync(join(root, "ws/src/a.js"), "swapped\n")
+    await assert.rejects(readWorkspaceFileSafely(join(root, "ws"), "src/a.js", 1024, identity), { code: "WORKSPACE_CHANGED_DURING_VERIFICATION" })
+  })
+
   test("refuses a final-component symlink, a swapped parent directory, a hardlink and an oversized file", async () => {
     const root = workspace()
     writeFileSync(join(root, "secret.txt"), "DECOY-SECRET\n")
