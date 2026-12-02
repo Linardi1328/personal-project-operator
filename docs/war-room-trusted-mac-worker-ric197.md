@@ -16,8 +16,8 @@ The smallest missing boundary between *one verified assignment* and *one supervi
 ### Existing PPO modules reused (not rebuilt)
 
 - `software-factory-remote-contract.mjs` — the signed `dispatch-request` envelope (exact project, branch, base/head SHA, allowed paths, permits, expiry, `maxDurationMs`, nonce, idempotency key), `verifyRemoteEnvelope`, `remotePayloadDigest`. The worker accepts nothing outside this contract.
-- `software-factory-collaboration-contract.mjs` — `collaborationStableStringify` / `collaborationSha256` for canonical signing and digests, and `verifyTaskOwnedCleanupTarget`, which is the only thing allowed to authorize recovery killing a process (pid **and** start-time token **and** workspace must match).
-- `development-codex-execution-adapter.mjs` — `CODEX_PRODUCTION_MODEL` is the only allowed model (see the audit note below).
+- **Not reused, by design:** `software-factory-collaboration-contract.mjs` (stable stringify, `verifyTaskOwnedCleanupTarget`). An existing repository guard forbids executable modules from importing the offline collaboration layer, and this change does not weaken it. The canonical-JSON helper and the task-ownership rule (pid **and** start-time token **and** the task's own workspace must match, journal record validated) are mirrored locally.
+- `development-codex-execution-adapter.mjs` — `CODEX_PRODUCTION_MODEL` is the only allowed model. The constant is **mirrored**, not imported (importing the adapter drags PPO run state into this module's import graph); a test asserts equality, and another walks the transitive import graph to prove it reaches only the remote contract.
 
 ### Audit findings that shaped the design
 
@@ -93,6 +93,18 @@ Experiment notes worth knowing: literal `/tmp` is **readable under `:minimal`** 
 - Profile enforcement for `codex exec` is proven via `codex sandbox -P` (same policy generator) and by argv acceptance; the live smoke run is where end-to-end enforcement inside `exec` is observed.
 - Descendants that call `setsid` leave the task process group, so group state alone proves nothing. After the group is gone the worker scans for any other process holding the task's private run directory (`lsof +D`, cwd or open file), kills it (task-owned by evidence), and reports `uncertain` (`PROCESSES_REMAIN_IN_WORKSPACE`). A process that keeps no cwd/fd in the run directory, or a missing `lsof` (fails closed on macOS), is a residual gap; the strongest fix is a dedicated per-task OS user, which this first slice does not have. Changed files are captured once through `O_NOFOLLOW` handles (parent directory re-resolved, regular file, link count 1, size capped, and device/inode pinned to the tree walk so a swapped parent can only expose a different file, which is refused) and hashed/copied/blob-verified from the same bytes, so a post-walk symlink swap by a surviving process cannot redirect the copy.
 - Permission profiles are a beta Codex feature; re-verify on every Codex upgrade (the version is pinned and a new release requires a new review).
+
+### Hardening added after independent review
+
+- **Smoke approval is not self-serviceable.** The plan digest is printed by the same tool, so a script could replay it. A real run additionally requires a human at an interactive TTY to type `I APPROVE REAL CODEX USAGE <digest prefix>`; no TTY means `BLOCKED`. A determined actor with a pseudo-terminal could still automate this: it raises the bar, it is not an identity proof. An owner-signed approval record verified against a key the caller cannot reach is the stronger future design.
+- **No orphaned agent on internal failure.** Any exception after the process is spawned terminates the task process group before the lock is released.
+- **Recovery fails toward holding the lock.** If a spawned agent could not be journalled, termination cannot be verified, or a process group is alive without a provable owner, `recover` retains the lock (`lockRetained: true`) and further tasks and plain `recover` are refused until the owner checks and runs `recover --confirm-no-survivors`.
+- **Journal records are validated** (hex request id matching the file name, pid > 1, pgid == pid, start-token digest, cwd equal to the task's own workspace) before anything is acted on; a malformed record fails closed. Journals are **not** MACed: anything able to write the state directory (not the model's commands, which are denied) can forge one. A keyed MAC held outside the state dir is future work.
+- **Binary pinning:** file and every ancestor must be root/worker-owned and not other-writable (sticky temp dirs allowed), path must be its own realpath, and identity is re-verified immediately before launch. Sibling files in the Codex install directory are **not** pinned; the code-mode host is disabled and the profile only needs the one binary.
+- **`codexHome` and canary paths** must be real paths (a symlink alias could fail to match the seatbelt deny rule) and `codexHome` must be disjoint from the state dir, repositories and home.
+- The trust object is branded: only objects produced by `normalizeWorkerTrust` skip normalization.
+- Smoke fixture plants a repo-local `.codex/config.toml` `notify` hook and requires that it never ran.
+- Known and unchanged: lost-ack replay requires a still-valid envelope (the result stays in the journal); `git worktree add` metadata is not pruned from the source repository; redaction patterns are best-effort (credentials are unreadable to model commands anyway); `git` itself is not hash-pinned.
 
 ## Credential arrangement (owner-provisioned, not done by this PR)
 

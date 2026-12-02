@@ -26,7 +26,6 @@ import { existsSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from "node:path"
 import { promisify } from "node:util"
-import { CODEX_PRODUCTION_MODEL } from "./development-codex-execution-adapter.mjs"
 import {
   remotePayloadDigest,
   verifyRemoteEnvelope
@@ -50,7 +49,9 @@ export const TRUSTED_MAC_WORKER_RESULT_SCHEMA = "ppo-trusted-mac-worker-result-v
 export const TRUSTED_MAC_WORKER_TRUST_SCHEMA = "ppo-trusted-mac-worker-trust-v1"
 export const SYNTHETIC_TEST_AUTHORIZATION_KIND = "synthetic-test-authorization"
 export const CODEX_PINNED_VERSION_LINE = "codex-cli 0.164.0"
-export const CODEX_WORKER_MODEL = CODEX_PRODUCTION_MODEL
+// Mirrored (not imported) so this module has no transitive path to PPO run state;
+// a test asserts it equals the adapter's CODEX_PRODUCTION_MODEL.
+export const CODEX_WORKER_MODEL = "gpt-5.6-sol"
 export const CODEX_WORKER_PERMISSION_PROFILE = "ppo-worker"
 export const WORKER_AUTHORITY = Object.freeze({
   grant: false,
@@ -88,6 +89,12 @@ const redactions = [
   [/"(?:access_token|refresh_token|id_token|api_key|OPENAI_API_KEY)"\s*:\s*"[^"]*"/giu, "\"[redacted-credential-field]\":\"[redacted]\""],
   [/\b(?:password|secret|token|credential)\s*[=:]\s*\S+/giu, "[redacted-assignment]"]
 ]
+
+const normalizedTrusts = new WeakSet()
+
+function ensureTrust(input) {
+  return input !== null && typeof input === "object" && normalizedTrusts.has(input) ? input : normalizeWorkerTrust(input)
+}
 
 export class TrustedMacWorkerError extends Error {
   constructor(code, message) {
@@ -316,7 +323,7 @@ export function normalizeWorkerTrust(raw) {
   if (!Array.isArray(raw.canaryPaths) || raw.canaryPaths.length > 16) {
     deny("TRUST_FIELDS_INVALID")
   }
-  return Object.freeze({
+  const normalized = Object.freeze({
     mode: TRUSTED_MAC_WORKER_MODE,
     stateDir: validateAbsolutePath(raw.stateDir, "TRUST_FIELDS_INVALID"),
     gitPath: validateAbsolutePath(raw.gitPath, "TRUST_FIELDS_INVALID"),
@@ -332,6 +339,8 @@ export function normalizeWorkerTrust(raw) {
     limits: Object.freeze(limits),
     canaryPaths: Object.freeze(raw.canaryPaths.map((path) => validateAbsolutePath(path, "TRUST_FIELDS_INVALID")))
   })
+  normalizedTrusts.add(normalized)
+  return normalized
 }
 
 /** Load a trust file only if it is a private regular file owned by this user. */
@@ -766,6 +775,12 @@ async function readJournal(path) {
   }
 }
 
+function validProcessRecord(record, trust, requestId) {
+  return isPlainObject(record) && Number.isSafeInteger(record.pid) && record.pid > 1 && record.pgid === record.pid &&
+    typeof record.startToken === "string" && digestPattern.test(record.startToken) &&
+    record.cwd === join(trust.stateDir, "runs", requestId, "workspace")
+}
+
 async function listJournals(trust) {
   let names
   try {
@@ -776,7 +791,12 @@ async function listJournals(trust) {
   }
   const journals = []
   for (const name of names.filter((entry) => entry.endsWith(".json")).sort()) {
-    journals.push(await readJournal(join(trust.stateDir, "journal", name)))
+    const entry = await readJournal(join(trust.stateDir, "journal", name))
+    if (entry && (!requestIdPattern.test(entry.requestId) || name !== `${entry.requestId}.json` || typeof entry.phase !== "string" ||
+        (entry.process && !validProcessRecord(entry.process, trust, entry.requestId)))) {
+      deny("JOURNAL_INVALID", "A journal record is malformed; refusing to act on it.")
+    }
+    journals.push(entry)
   }
   return journals.filter(Boolean)
 }
@@ -867,6 +887,25 @@ async function verifyExecutable(trust) {
   if (info.isSymbolicLink() || !info.isFile() || (info.mode & 0o111) === 0 || (info.mode & 0o022) !== 0) {
     deny("CODEX_EXECUTABLE_UNSAFE", "Pinned Codex executable must be a regular, non-group/world-writable file.")
   }
+  const uid = typeof process.getuid === "function" ? process.getuid() : null
+  if (uid !== null && info.uid !== uid && info.uid !== 0) {
+    deny("CODEX_EXECUTABLE_UNSAFE", "Pinned Codex executable must be owned by root or the worker user.")
+  }
+  if ((await realpath(trust.codex.executablePath).catch(() => null)) !== trust.codex.executablePath) {
+    deny("CODEX_EXECUTABLE_UNSAFE", "Pinned Codex path must not traverse symlinks.")
+  }
+  // No ancestor may let another user replace the binary: root/worker-owned and
+  // not group/world-writable (a sticky world-writable directory such as /tmp is
+  // acceptable because others cannot rename or delete entries they do not own).
+  for (let dir = dirname(trust.codex.executablePath); ; dir = dirname(dir)) {
+    const ancestor = await lstat(dir)
+    const unwritable = (ancestor.mode & 0o022) === 0 || (ancestor.mode & 0o1000) !== 0
+    const trustedOwner = uid === null || ancestor.uid === uid || ancestor.uid === 0
+    if (!unwritable || !trustedOwner) {
+      deny("CODEX_EXECUTABLE_UNSAFE", "A parent directory of the pinned Codex executable is writable by other users.")
+    }
+    if (dirname(dir) === dir) break
+  }
   const digest = sha256(await readFile(trust.codex.executablePath))
   if (digest !== trust.codex.sha256) {
     deny("CODEX_EXECUTABLE_MISMATCH")
@@ -900,6 +939,18 @@ async function assertRealStateDir(stateDir) {
       if (parent === current) deny("STATE_DIR_INVALID")
       current = parent
     }
+  }
+}
+
+async function assertDisjointRealCredentialPaths(trust) {
+  const home = trust.codex.codexHome
+  if ((await realpath(home).catch(() => null)) !== home) deny("CODEX_HOME_NOT_REAL_PATH")
+  const others = [trust.stateDir, ...Object.values(trust.repositories).map((entry) => entry.repoPath)]
+  if (home === homedir() || others.some((other) => insidePath(home, other) || insidePath(other, home))) {
+    deny("CODEX_HOME_OVERLAPS_WORKER_PATHS")
+  }
+  for (const canary of trust.canaryPaths) {
+    if ((await realpath(canary).catch(() => null)) !== canary) deny("CANARY_NOT_REAL_PATH")
   }
 }
 
@@ -977,11 +1028,12 @@ export async function runTrustedMacWorkerOnce(assignment, trustInput, deps = {})
 
   // ---- Phase A: pure admission. Any failure here leaves everything unchanged.
   try {
-    trust = trustInput?.stateDir && trustInput?.authority?.publicKey ? trustInput : normalizeWorkerTrust(trustInput)
+    trust = ensureTrust(trustInput)
     validated = validateAssignment(assignment, trust, now())
     base = { requestId: validated.request.requestId, requestHash: validated.requestHash }
     const git = gitRunner(trust)
     await verifyExecutable(trust)
+    await assertDisjointRealCredentialPaths(trust)
     await verifyRepository(trust, git, validated.request)
     await assertNotPaused(trust, validated.request.requestId)
     const prior = await findPriorJournal(trust, validated)
@@ -1210,6 +1262,7 @@ async function executeTask(context) {
   const env = minimalExecutionEnv({ homePath: paths.home, tmpPath: paths.tmp, codexHome: trust.codex.codexHome })
   const prompt = buildTaskPrompt(authorization)
 
+  await verifyExecutable(trust) // re-pin immediately before launch to shrink the check-to-use window
   await advance("agent_launching", { workspace: paths.workspace, invocationDigest: invocation.argvDigest })
   const supervised = await superviseAgent({
     trust, request, authorization, argv, env, prompt, paths, journal, advance, deps, now, fault, taskDeadline, limitsReport
@@ -1423,6 +1476,20 @@ async function protectedSnapshot(trust, git, repoPath) {
 // Supervised subprocess
 
 async function superviseAgent(context) {
+  const holder = { pid: null }
+  try {
+    return await superviseAgentCore(context, holder)
+  } catch (error) {
+    // Whatever failed after spawn, never leave a live, credentialed agent behind
+    // with the lock released. Only a simulated hard crash skips this.
+    if (!(error instanceof SimulatedWorkerCrash) && holder.pid) {
+      await terminateGroup(holder.pid)
+    }
+    throw error
+  }
+}
+
+async function superviseAgentCore(context, holder) {
   const { trust, request, authorization, argv, env, prompt, paths, journal, advance, deps, now, fault, taskDeadline, limitsReport } = context
   const child = spawn(trust.codex.executablePath, argv, {
     cwd: paths.workspace,
@@ -1433,6 +1500,7 @@ async function superviseAgent(context) {
   let spawnError = null
   child.on("error", (error) => { spawnError = error })
   const pid = child.pid
+  holder.pid = Number.isInteger(pid) ? pid : null
   if (!Number.isInteger(pid)) {
     await sleep(10)
     return {
@@ -1622,7 +1690,7 @@ function emptyEvidence() {
 export async function recoverTrustedMacWorker(trustInput, deps = {}) {
   let trust
   try {
-    trust = trustInput?.stateDir && trustInput?.authority?.publicKey ? trustInput : normalizeWorkerTrust(trustInput)
+    trust = ensureTrust(trustInput)
   } catch (error) {
     return deniedResult(error)
   }
@@ -1645,12 +1713,21 @@ export async function recoverTrustedMacWorker(trustInput, deps = {}) {
   if (incomplete.length === 0 && !lock) {
     return buildResult({}, { outcome: "denied", code: "NOTHING_TO_RECOVER" })
   }
+  // A lock retained by an earlier recovery means a live agent could not be ruled
+  // out. Only an explicit owner confirmation that no survivors exist releases it.
+  if (lock?.retained === true && deps.confirmNoSurvivors !== true) {
+    return deniedResult(new TrustedMacWorkerError("MANUAL_CHECK_REQUIRED"))
+  }
+  let retainLock = false
 
   const recovered = []
   for (const entry of incomplete) {
     let termination = ["agent_launching", "agent_running"].includes(entry.phase) && !entry.process
       ? "launch_window_process_unrecorded_manual_check_required"
       : "no_process_recorded"
+    if (["agent_launching", "agent_running"].includes(entry.phase) && !entry.process) {
+      retainLock = true // spawned-but-unjournalled agent cannot be located
+    }
     if (entry.process?.pid && entry.process.startToken) {
       const lstart = await processStartTime(entry.process.pid)
       const alive = groupAlive(entry.process.pgid ?? entry.process.pid)
@@ -1664,8 +1741,12 @@ export async function recoverTrustedMacWorker(trustInput, deps = {}) {
       if (owned) {
         const result = await terminateGroup(entry.process.pgid ?? entry.process.pid)
         termination = result.gone ? "owned_process_terminated" : "owned_process_termination_unverified"
-      } else if (alive && !sameProcess) {
-        termination = "pid_reused_not_task_owned_left_alone"
+        if (!result.gone) retainLock = true
+      } else if (alive) {
+        // The group is still alive but the leader is not provably this task's
+        // process (it may have died, leaving descendants, or the pid was reused).
+        termination = "group_alive_not_provably_task_owned_manual_check_required"
+        retainLock = true
       } else {
         termination = "process_already_gone"
       }
@@ -1683,6 +1764,16 @@ export async function recoverTrustedMacWorker(trustInput, deps = {}) {
     await atomicWriteJson(journalPath(trust, entry.requestId), entry)
     recovered.push(result)
   }
-  await releaseLock(lockPath)
-  return Object.freeze({ schema: TRUSTED_MAC_WORKER_RESULT_SCHEMA, outcome: "recovered", recovered, authority: WORKER_AUTHORITY })
+  if (retainLock) {
+    await writeFile(lockPath, JSON.stringify({ retained: true, pid: null, startToken: null, retainedAt: new Date().toISOString() }), { mode: 0o600 })
+  } else {
+    await releaseLock(lockPath)
+  }
+  return Object.freeze({
+    schema: TRUSTED_MAC_WORKER_RESULT_SCHEMA,
+    outcome: "recovered",
+    recovered,
+    lockRetained: retainLock,
+    authority: WORKER_AUTHORITY
+  })
 }

@@ -6,7 +6,8 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { after, describe, test } from "node:test"
 import { fileURLToPath } from "node:url"
-import { OFFICIAL_CODEX_RELEASES, SMOKE_TASK, buildSmokePlan } from "./trusted-mac-worker-smoke.mjs"
+import { PassThrough } from "node:stream"
+import { OFFICIAL_CODEX_RELEASES, SMOKE_TASK, buildSmokePlan, ownerConfirmationPhrase, promptOwnerConfirmation } from "./trusted-mac-worker-smoke.mjs"
 
 const smoke = fileURLToPath(new URL("./trusted-mac-worker-smoke.mjs", import.meta.url))
 const roots = []
@@ -83,6 +84,25 @@ describe("real-agent smoke harness (never simulates)", () => {
     assert.deepEqual(SMOKE_TASK.expectedChangedPaths, ["src/greeting.mjs"])
     assert.ok(Object.values(OFFICIAL_CODEX_RELEASES).every((hash) => /^[a-f0-9]{64}$/u.test(hash)))
     assert.equal(createHash("sha256").update("x").digest("hex").length, 64)
+  })
+
+  test("a replayed digest is not approval: a human must type the phrase at a TTY", async () => {
+    const digest = "ab".repeat(32)
+    const make = (isTTY) => { const stream = new PassThrough(); stream.isTTY = isTTY; return stream }
+    // No TTY (script, CI or agent): refused without reading anything.
+    assert.equal(await promptOwnerConfirmation(digest, { input: make(false), output: make(false) }), false)
+    // TTY but wrong or partial phrase.
+    for (const wrong of ["yes", "I APPROVE", ownerConfirmationPhrase("cd".repeat(32))]) {
+      const input = make(true)
+      const pending = promptOwnerConfirmation(digest, { input, output: make(true) })
+      input.write(`${wrong}\n`)
+      assert.equal(await pending, false)
+    }
+    // TTY and the exact phrase for THIS digest.
+    const input = make(true)
+    const pending = promptOwnerConfirmation(digest, { input, output: make(true) })
+    input.write(`${ownerConfirmationPhrase(digest)}\n`)
+    assert.equal(await pending, true)
   })
 
   test("rejects malformed usage", () => {

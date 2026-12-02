@@ -459,16 +459,44 @@ describe("trusted Mac worker: disabled by default and authorization", () => {
     assert.deepEqual(result.authority, { grant: false, canExecute: false, releaseAuthorized: false, productionAuthority: false })
   })
 
-  test("module has no import path to live Phase 1F authority, fences or PostgreSQL", () => {
-    const source = readFileSync(join(here, "trusted-mac-worker.mjs"), "utf8")
-    const imports = [...source.matchAll(/from "([^"]+)"/gu)].map((match) => match[1])
-    for (const specifier of imports) {
-      assert.doesNotMatch(specifier, /postgres|fence|canonical|authority-gateway|continue-orchestrator|run-state/u, `forbidden import ${specifier}`)
+  test("the whole transitive import graph has no path to Phase 1F fences, PostgreSQL, run state or the collaboration layer", () => {
+    const seen = new Set()
+    const visit = (file) => {
+      if (seen.has(file)) return
+      seen.add(file)
+      const source = readFileSync(join(here, file), "utf8")
+      for (const match of source.matchAll(/(?:from|import)\s*\(?\s*"([^"]+)"/gu)) {
+        const specifier = match[1]
+        if (specifier.startsWith("node:")) {
+          assert.ok(!/node:(?:net|http|https|dgram|tls|dns)$/u.test(specifier), `${file} imports ${specifier}`)
+          continue
+        }
+        assert.ok(specifier.startsWith("./"), `${file} imports non-local ${specifier}`)
+        visit(specifier.slice(2))
+      }
     }
-    assert.ok(imports.includes("./software-factory-remote-contract.mjs"))
-    assert.ok(!imports.some((specifier) => /collaboration/u.test(specifier)), "the repository guard forbids importing the offline collaboration layer")
-    assert.ok(imports.includes("./development-codex-execution-adapter.mjs"))
+    visit("trusted-mac-worker.mjs")
+    for (const file of seen) {
+      assert.doesNotMatch(file, /postgres|fence|canonical|authority-gateway|continue-orchestrator|run-state|collaboration|ledger|staging|adapter/u, `forbidden transitive module ${file}`)
+    }
+    assert.deepEqual([...seen].sort(), ["software-factory-remote-contract.mjs", "trusted-mac-worker.mjs"])
+    const source = readFileSync(join(here, "trusted-mac-worker.mjs"), "utf8")
     assert.doesNotMatch(source, /createServer|\.listen\(|http\.|https\./u)
+  })
+
+  test("the mirrored model constant equals the existing adapter's pinned production model", async () => {
+    const adapter = await import("./development-codex-execution-adapter.mjs")
+    assert.equal(CODEX_WORKER_MODEL, adapter.CODEX_PRODUCTION_MODEL)
+  })
+
+  test("an unbranded look-alike trust object cannot skip normalization", async () => {
+    const fixture = setup()
+    const built = fixture.assignment()
+    const forged = { stateDir: fixture.stateDir, authority: { publicKey: fixture.publicKey }, enabled: false }
+    const result = await runTrustedMacWorkerOnce(built.assignment, forged)
+    assert.equal(result.outcome, "denied")
+    assert.equal(result.code, "WORKER_DISABLED")
+    assert.equal(fixture.invocations().length, 0)
   })
 })
 
@@ -540,6 +568,21 @@ describe("trusted Mac worker: pinned executable", () => {
     const writable = setup()
     chmodSync(writable.executablePath, 0o777)
     await expectDenied(writable, writable.assignment(), "CODEX_EXECUTABLE_UNSAFE")
+
+    const writableParent = setup()
+    chmodSync(join(writableParent.root, "bin"), 0o777)
+    await expectDenied(writableParent, writableParent.assignment(), "CODEX_EXECUTABLE_UNSAFE")
+
+    const aliasedHome = setup()
+    const aliasPath = join(aliasedHome.root, "codex-home-alias")
+    symlinkSync(aliasedHome.codexHome, aliasPath)
+    aliasedHome.trust.codex.codexHome = aliasPath
+    await expectDenied(aliasedHome, aliasedHome.assignment(), "CODEX_HOME_NOT_REAL_PATH")
+
+    const overlapping = setup()
+    mkdirSync(join(overlapping.stateDir, "creds"), { recursive: true })
+    overlapping.trust.codex.codexHome = join(overlapping.stateDir, "creds")
+    await expectDenied(overlapping, overlapping.assignment(), "CODEX_HOME_OVERLAPS_WORKER_PATHS")
 
     const wrongVersion = setup({ versionLine: "codex-cli 9.9.9" })
     await expectDenied(wrongVersion, wrongVersion.assignment(), "CODEX_VERSION_MISMATCH")
@@ -921,8 +964,16 @@ describe("trusted Mac worker: concurrency, idempotency and crash recovery", () =
       writeFileSync(journalFile, JSON.stringify(journal))
       rmSync(join(fixture.stateDir, "worker.lock"))
       const recovery = await recoverTrustedMacWorker(fixture.trust)
-      assert.equal(recovery.recovered[0].process.termination, "pid_reused_not_task_owned_left_alone")
+      assert.equal(recovery.recovered[0].process.termination, "group_alive_not_provably_task_owned_manual_check_required")
       assert.ok(processAlive(agentPid), "an unverified process must be left alone")
+      assert.equal(recovery.lockRetained, true, "the lock stays held while a live agent cannot be ruled out")
+      const blocked = await runTrustedMacWorkerOnce(fixture.assignment().assignment, fixture.trust)
+      assert.equal(blocked.code, "WORKER_BUSY")
+      const refused = await recoverTrustedMacWorker(fixture.trust)
+      assert.equal(refused.code, "MANUAL_CHECK_REQUIRED")
+      killGroup(agentPid)
+      const released = await recoverTrustedMacWorker(fixture.trust, { confirmNoSurvivors: true })
+      assert.equal(released.lockRetained, false)
     } finally {
       killGroup(agentPid)
     }
