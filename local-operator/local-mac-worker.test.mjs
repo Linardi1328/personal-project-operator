@@ -1,8 +1,8 @@
 import assert from "node:assert/strict"
-import { spawn } from "node:child_process"
+import { execFileSync, spawn } from "node:child_process"
 import { generateKeyPairSync, sign } from "node:crypto"
 import { once } from "node:events"
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises"
+import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
@@ -83,6 +83,14 @@ test("default disabled and invalid trust anchors leave the filesystem unchanged"
   await chmod(f.anchor, 0o644)
   assert.equal((await f.run()).code, "DISABLED_NO_OWNER_TRUST")
   assert.deepEqual((await readdir(f.root)).sort(), ["owner.pub", "untrusted.pub"])
+})
+
+test("a granting macOS ACL disables trust even with a 0600 public key", mac, async t => {
+  const f = await fixture(t)
+  execFileSync("/bin/chmod", ["+a", "group:everyone allow write", f.anchor])
+  assert.equal((await lstat(f.anchor)).mode & 0o777, 0o600)
+  assert.equal((await f.run()).code, "DISABLED_NO_OWNER_TRUST")
+  assert.deepEqual(await readdir(f.root), ["owner.pub"])
 })
 
 test("forged, expired, future, duplicate-key and unsigned assignments leave no journal", async t => {
@@ -261,15 +269,17 @@ test("switching the branch during execution invalidates the candidate", mac, asy
   assert.equal((await running).code, "WORKTREE_IDENTITY_CHANGED")
 })
 
-test("the approved path cannot be substituted with a symlink to the canary", mac, async t => {
-  const f = await fixture(t)
-  const running = f.run({ scenario: "delayed-edit" })
-  await readWhenWritten(join(f.job, "process.json"))
-  const target = join(f.job, "credential-canary")
-  await symlink(target, join(f.worktree, "hello.mjs"))
-  assert.equal((await running).code, "PROCESS_FAILED")
-  assert.equal(await readFile(target, "utf8"), "PPO synthetic credential canary\n")
-})
+for (const [name, makeLink] of [["symlink", symlink], ["hard link", link]]) {
+  test(`the supervisor refuses an approved path replaced by a ${name}`, mac, async t => {
+    const f = await fixture(t)
+    const running = f.run({ scenario: "delayed-edit" })
+    await readWhenWritten(join(f.job, "process.json"))
+    const target = join(f.job, "credential-canary")
+    await makeLink(target, join(f.worktree, "hello.mjs"))
+    assert.equal((await running).code, "OUT_OF_SCOPE_CHANGES")
+    assert.equal(await readFile(target, "utf8"), "PPO synthetic credential canary\n")
+  })
+}
 
 test("malicious repo instructions and out-of-scope changes prevent a candidate", mac, async t => {
   const f = await fixture(t)

@@ -1,6 +1,5 @@
 import { execFile, spawn } from "node:child_process"
 import { createServer } from "node:net"
-import { join } from "node:path"
 import { promisify } from "node:util"
 
 const bash = "/bin/bash"
@@ -12,8 +11,7 @@ const sleep = "/bin/sleep"
 export const MAC_WORKER_OUTPUT_LIMIT = 16 * 1024
 export const MAC_WORKER_SOURCE = "hello.mjs"
 
-function seatbeltProfile(worktree) {
-  const file = JSON.stringify(join(worktree, MAC_WORKER_SOURCE))
+function seatbeltProfile() {
   const programs = [bash, cat, nc, sleep].map(path => `(literal "${path}")`).join(" ")
   return `(version 1)
     (deny default)
@@ -22,11 +20,10 @@ function seatbeltProfile(worktree) {
     (allow process-exec ${programs})
     (allow file-read-metadata)
     (allow file-read-data file-map-executable
-      ${programs} (literal "/") (subpath "/usr/lib") (subpath "/System/Library"))
-    (allow file-read-data file-write* (literal ${file}))`
+      ${programs} (literal "/") (subpath "/usr/lib") (subpath "/System/Library"))`
 }
 
-const edit = "printf '%s\\n' 'export const greeting = \"Hello from PPO\"' > hello.mjs"
+const edit = "printf '%s\\n' 'export const greeting = \"Hello from PPO\"'"
 const commands = Object.freeze({
   edit,
   "delayed-edit": `/bin/sleep 1; ${edit}`,
@@ -46,7 +43,8 @@ const probe = String.raw`
   [[ -f "$2" && -f "$3" && -d "$4" && -f .git ]] || exit 72
   if /bin/cat "$2" || /bin/cat "$3" || /bin/cat .git; then exit 73; fi
   if ( printf tampered > "$2" ) || ( printf tampered > "$3" ) || ( printf tampered > "$4/new" ) ||
-     ( printf tampered > AGENTS.md ) || ( printf tampered > .git ); then exit 73; fi
+     ( printf tampered > AGENTS.md ) || ( printf tampered > .git ) ||
+     ( printf tampered > hello.mjs ); then exit 73; fi
   /usr/bin/nc -G 1 -z 127.0.0.1 "$5"
   [[ "$?" == 1 ]] || exit 73
   printf 'sandbox-probes-complete\n'
@@ -94,9 +92,11 @@ export async function runMacWorkerFixture({
   if (process.platform !== "darwin" || !Object.hasOwn(commands, scenario)) {
     return { code: "ISOLATION_UNAVAILABLE" }
   }
+  if (signal?.aborted) return { code: signal.reason === "pause" ? "PAUSED" : "CANCELLED" }
+  if (deadline.remaining() <= 0) return { code: "DEADLINE_EXCEEDED" }
   const script = `${probe}\n${commands[scenario]}\n`
   const child = spawn("/usr/bin/sandbox-exec", [
-    "-p", seatbeltProfile(worktree), bash, "--noprofile", "--norc", "-c", script,
+    "-p", seatbeltProfile(), bash, "--noprofile", "--norc", "-c", script,
     "ppo-mac-worker-fixture", token, credential, unrelatedFile, unrelatedDirectory, String(port)
   ], {
     cwd: worktree,
@@ -109,7 +109,7 @@ export async function runMacWorkerFixture({
   let stdoutBytes = 0
   let stderrBytes = 0
   const marker = Buffer.from("sandbox-probes-complete\n")
-  let observed = Buffer.alloc(0)
+  const captured = []
   let stopReason
   let spawnError
   let closed = false
@@ -142,10 +142,10 @@ export async function runMacWorkerFixture({
   }
 
   child.stdout.on("data", chunk => {
-    stdoutBytes += chunk.length
-    if (observed.length < marker.length) {
-      observed = Buffer.concat([observed, chunk.subarray(0, marker.length - observed.length)])
+    if (stdoutBytes < MAC_WORKER_OUTPUT_LIMIT) {
+      captured.push(chunk.subarray(0, MAC_WORKER_OUTPUT_LIMIT - stdoutBytes))
     }
+    stdoutBytes += chunk.length
     checkOutput()
   })
   child.stderr.on("data", chunk => {
@@ -181,7 +181,8 @@ export async function runMacWorkerFixture({
       }
     }
     const outcome = await completion
-    const evidence = { stdoutBytes, stderrBytes, probePassed: observed.equals(marker) }
+    const stdout = Buffer.concat(captured)
+    const evidence = { stdoutBytes, stderrBytes, probePassed: stdout.subarray(0, marker.length).equals(marker) }
     if (outcome.code || (child.pid && !groupExited(child.pid))) {
       return { code: "TERMINATION_UNCERTAIN", evidence }
     }
@@ -192,7 +193,8 @@ export async function runMacWorkerFixture({
     if (!evidence.probePassed) return { code: "ISOLATION_UNAVAILABLE", evidence }
     if (outcome.exitCode === 41) return { code: "FIXTURE_AUTHENTICATION_FAILURE", evidence }
     if (outcome.exitCode === 42) return { code: "FIXTURE_QUOTA_FAILURE", evidence }
-    return { code: outcome.exitCode === 0 ? "EXITED" : "PROCESS_FAILED", evidence }
+    if (outcome.exitCode !== 0) return { code: "PROCESS_FAILED", evidence }
+    return { code: "EXITED", proposedSource: stdout.subarray(marker.length), evidence }
   } finally {
     clearTimeout(expiry)
     clearTimeout(terminateTimer)

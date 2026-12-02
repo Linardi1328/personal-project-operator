@@ -93,7 +93,7 @@ async function verifyWorktree(location, task, head, deadline) {
     await git(source, deadline, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored") === ""
 }
 
-export async function commitMacWorkerFixture(location, task, deadline, checkRunning) {
+export async function commitMacWorkerFixture(location, task, proposedSource, deadline, checkRunning) {
   const { worktree, credential, unrelatedDirectory, unrelatedFile, unrelatedHead } = location
   if ((await readFile(credential, "utf8")) !== canary ||
       (await readFile(unrelatedFile, "utf8")) !== outsideSource ||
@@ -105,19 +105,23 @@ export async function commitMacWorkerFixture(location, task, deadline, checkRunn
   if (!await verifyWorktree(location, task, task.baseSha, deadline)) {
     return { code: "WORKTREE_IDENTITY_CHANGED" }
   }
-  const files = (await readdir(worktree)).sort()
-  if (files.length === 1 && files[0] === ".git") return { code: "NO_CANDIDATE" }
-  if (files.length !== 2 || files[0] !== ".git" || files[1] !== MAC_WORKER_SOURCE) {
-    return { code: "OUT_OF_SCOPE_CHANGES" }
-  }
+  if ((await readdir(worktree)).join() !== ".git") return { code: "OUT_OF_SCOPE_CHANGES" }
+  if (proposedSource.length === 0) return { code: "NO_CANDIDATE" }
+  if (proposedSource.length > sourceLimit) return { code: "SOURCE_LIMIT" }
+  // A subprocess proposes bytes through stdout only. Exclusive creation in
+  // the verified checkout refuses any pre-existing file, link or symlink.
   const path = join(worktree, MAC_WORKER_SOURCE)
+  checkRunning()
+  try {
+    await writeFile(path, proposedSource, { flag: "wx", mode: 0o600 })
+  } catch (error) {
+    if (error.code === "EEXIST") return { code: "OUT_OF_SCOPE_CHANGES" }
+    throw error
+  }
   const info = await lstat(path)
-  if (!info.isFile() || info.nlink !== 1 || (info.mode & 0o111) ||
-      info.size < 1 || info.size > sourceLimit || await realpath(path) !== path) {
+  if (!info.isFile() || info.nlink !== 1 || await realpath(path) !== path) {
     return { code: "OUT_OF_SCOPE_CHANGES" }
   }
-  // The subprocess is gone and this private checkout never runs Git hooks,
-  // filters from user config, or commands from the worktree.
   checkRunning()
   await git(worktree, deadline, "add", "--", MAC_WORKER_SOURCE)
   checkRunning()

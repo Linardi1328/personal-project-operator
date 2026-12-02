@@ -1,10 +1,12 @@
 #!/usr/bin/env node
+import { execFile } from "node:child_process"
 import { createPublicKey, randomBytes, verify } from "node:crypto"
 import { constants } from "node:fs"
 import { lstat, mkdir, open, realpath, rmdir } from "node:fs/promises"
 import { tmpdir, userInfo } from "node:os"
 import { basename, dirname, join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
+import { promisify } from "node:util"
 import { normalizeDevelopmentRunId } from "./development-run-state.mjs"
 import { collaborationSha256, collaborationStableStringify } from "./software-factory-collaboration-contract.mjs"
 import { SOFTWARE_FACTORY_REMOTE_MAX_ENVELOPE_BYTES } from "./software-factory-remote-contract.mjs"
@@ -19,6 +21,7 @@ const sha256 = /^[0-9a-f]{64}$/u
 const safeRoot = /^\/[A-Za-z0-9_./ -]+$/u
 const status = (code, outcome = "blocked") => ({ protocol, status: outcome, code })
 const canonical = collaborationStableStringify
+const exec = promisify(execFile)
 
 function exactKeys(value, keys) {
   return value && typeof value === "object" && !Array.isArray(value) &&
@@ -77,6 +80,28 @@ async function readPrivateFile(path, limit) {
   }
 }
 
+async function checkMacTrustPath(root, anchor) {
+  const paths = [anchor]
+  for (let path = root; ; path = dirname(path)) {
+    const info = await lstat(path)
+    const rootSticky = info.uid === 0 && Boolean(info.mode & 0o1000)
+    if (!info.isDirectory() || ![0, process.getuid()].includes(info.uid) ||
+        ((info.mode & 0o022) && !rootSticky)) throw new Error("unsafe trust ancestor")
+    paths.push(path)
+    if (path === "/") break
+  }
+  // macOS may show an xattr marker even when a granting ACL is also present.
+  // Inspect ACL entry lines, including on the ancestors of the trust root.
+  const { stdout } = await exec("/bin/ls", ["-lden", ...paths], {
+    env: { PATH: "/usr/bin:/bin", LC_ALL: "C" }, timeout: 1000, killSignal: "SIGKILL", maxBuffer: 8192
+  })
+  for (const line of stdout.split("\n")) {
+    if (/^\s+\d+:/u.test(line) && !/^\s+\d+: \S+ deny [^\n]+$/u.test(line)) {
+      throw new Error("untrusted access control entry")
+    }
+  }
+}
+
 async function trustedOwner(root) {
   if (process.getuid?.() === undefined || process.getuid() === 0 ||
       !safeRoot.test(root) || resolve(root) !== root || await realpath(root) !== root) throw new Error("invalid root")
@@ -84,7 +109,9 @@ async function trustedOwner(root) {
   // directory. No task, environment variable, or CLI flag selects this path.
   const dir = await lstat(root)
   if (!dir.isDirectory() || dir.uid !== process.getuid() || dir.mode & 0o077) throw new Error("unsafe root")
-  const pem = await readPrivateFile(join(root, "owner.pub"), 256)
+  const anchor = join(root, "owner.pub")
+  if (process.platform === "darwin") await checkMacTrustPath(root, anchor)
+  const pem = await readPrivateFile(anchor, 256)
   if (!pem.startsWith("-----BEGIN PUBLIC KEY-----\n")) throw new Error("invalid trust anchor")
   const key = createPublicKey(pem)
   if (key.asymmetricKeyType !== "ed25519" ||
@@ -197,7 +224,7 @@ async function executeFixture(root, job, task, requestHash, { signal, scenario }
     // An unacknowledged stop takes precedence over elapsed time or cancellation.
     if (proc.code === "TERMINATION_UNCERTAIN" || proc.code === "ISOLATION_VIOLATION") candidate = { code: proc.code }
     if (candidate.code === "EXITED") {
-      candidate = await commitMacWorkerFixture(location, task, deadline, () => {
+      candidate = await commitMacWorkerFixture(location, task, proc.proposedSource, deadline, () => {
         if (stopReason(deadline, signal)) throw new Error("commit interrupted")
       })
     }
