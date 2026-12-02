@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process"
+import { createHash } from "node:crypto"
 import { lstat, mkdir, readFile, readdir, realpath, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
@@ -13,7 +14,7 @@ const sourceLimit = 4096
 
 async function git(directory, deadline, ...args) {
   const remaining = deadline.remaining()
-  if (remaining <= 0) throw new Error("deadline")
+  if (remaining <= 0 || deadline.signal?.aborted) throw new Error("Git operation stopped")
   const { stdout } = await exec("/usr/bin/git", [
     "-C", directory, "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
     "-c", "core.autocrlf=false", ...args
@@ -34,6 +35,7 @@ async function git(directory, deadline, ...args) {
       GIT_COMMITTER_DATE: "2000-01-01T00:00:00Z"
     },
     killSignal: "SIGKILL",
+    signal: deadline.signal,
     timeout: Math.min(MAX_WORKSPACE_GIT_TIMEOUT_MS, remaining),
     maxBuffer: MAX_WORKSPACE_GIT_OUTPUT_BYTES
   })
@@ -47,6 +49,7 @@ async function directoryIdentity(path) {
 }
 
 export async function prepareMacWorkerFixture(job, task, deadline) {
+  if (deadline.remaining() <= 0 || deadline.signal?.aborted) throw new Error("fixture preparation stopped")
   const source = join(job, "source")
   const worktree = join(job, "worktree")
   const credential = join(job, "credential-canary")
@@ -129,8 +132,9 @@ export async function commitMacWorkerFixture(location, task, proposedSource, dea
   const candidateSha = (await git(worktree, deadline, "rev-parse", "HEAD")).trim()
   const parents = (await git(worktree, deadline, "show", "-s", "--format=%P", candidateSha)).trim()
   const tree = await git(worktree, deadline, "ls-tree", "-r", "-z", candidateSha)
+  const expectedBlob = createHash("sha1").update(`blob ${proposedSource.length}\0`).update(proposedSource).digest("hex")
   if (!/^[a-f0-9]{40}$/u.test(candidateSha) || parents !== task.baseSha ||
-      !/^100644 blob [a-f0-9]{40}\thello\.mjs\0$/u.test(tree) ||
+      tree !== `100644 blob ${expectedBlob}\t${MAC_WORKER_SOURCE}\0` ||
       !await verifyWorktree(location, task, candidateSha, deadline) ||
       await git(worktree, deadline, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored") !== "") {
     return { code: "CANDIDATE_VERIFICATION_FAILED" }

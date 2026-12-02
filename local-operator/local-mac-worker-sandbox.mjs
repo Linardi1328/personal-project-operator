@@ -52,7 +52,8 @@ const probe = String.raw`
 
 // Run the same client against the loopback target with and without Seatbelt.
 // Count accepted connections independently of the subprocess exit status.
-export async function withMacWorkerProbeTarget(run) {
+export async function withMacWorkerProbeTarget(deadline, run) {
+  if (deadline.remaining() <= 0 || deadline.signal?.aborted) throw new Error("probe stopped")
   let connections = 0
   const server = createServer(socket => {
     connections += 1
@@ -65,7 +66,8 @@ export async function withMacWorkerProbeTarget(run) {
     })
     const { port } = server.address()
     await exec(nc, ["-G", "1", "-z", "127.0.0.1", String(port)], {
-      timeout: 1000, killSignal: "SIGKILL", env: { PATH: "/usr/bin:/bin", LC_ALL: "C" }
+      timeout: Math.max(1, Math.min(1000, deadline.remaining())),
+      killSignal: "SIGKILL", signal: deadline.signal, env: { PATH: "/usr/bin:/bin", LC_ALL: "C" }
     })
     if (connections !== 1) throw new Error("probe control failed")
     const result = await run(port)

@@ -2,14 +2,15 @@ import assert from "node:assert/strict"
 import { execFileSync, spawn } from "node:child_process"
 import { generateKeyPairSync, sign } from "node:crypto"
 import { once } from "node:events"
+import { writeFileSync } from "node:fs"
 import { chmod, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
 import test from "node:test"
 import { makeDevelopmentRunId } from "./development-run-state.mjs"
-import { collaborationStableStringify as canonical } from "./software-factory-collaboration-contract.mjs"
-import { MAC_WORKER_BASE_SHA } from "./local-mac-worker-git.mjs"
+import { canonicalRemoteJson as canonical } from "./software-factory-remote-contract.mjs"
+import { MAC_WORKER_BASE_SHA, commitMacWorkerFixture, prepareMacWorkerFixture } from "./local-mac-worker-git.mjs"
 import { runLocalMacWorkerForTest as runLocalMacWorker } from "./local-mac-worker.mjs"
 
 const protocol = "ppo-local-mac-worker-v1"
@@ -290,4 +291,17 @@ test("malicious repo instructions and out-of-scope changes prevent a candidate",
   await writeFile(join(f.worktree, "unexpected", ".ignored"), "unauthorized\n")
   assert.equal((await running).code, "OUT_OF_SCOPE_CHANGES")
   assert.deepEqual((await readdir(join(f.job, "unrelated-repository"))).sort(), [".git", "README.md"])
+})
+
+test("candidate verification rejects a blob that differs from the proposed bytes", mac, async t => {
+  const f = await fixture(t)
+  await mkdir(f.job, { mode: 0o700 })
+  const expires = performance.now() + 10000
+  const deadline = { remaining: () => Math.floor(expires - performance.now()) }
+  const location = await prepareMacWorkerFixture(f.job, f.task, deadline)
+  let checks = 0
+  const result = await commitMacWorkerFixture(location, f.task, Buffer.from("proposed change\n"), deadline, () => {
+    if (++checks === 2) writeFileSync(join(f.worktree, "hello.mjs"), "different change\n")
+  })
+  assert.deepEqual(result, { code: "CANDIDATE_VERIFICATION_FAILED" })
 })

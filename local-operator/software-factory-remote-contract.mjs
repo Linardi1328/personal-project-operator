@@ -62,6 +62,9 @@ function canonical(value) {
   }
   return JSON.stringify(value)
 }
+// Serialization is shared with the separately signed local fixture contract.
+export { canonical as canonicalRemoteJson }
+
 /** Hash a validated snapshot so callers cannot change the signed data mid-operation. */
 export function remotePayloadDigest(payload) {
   const snapshot = snapshotPlainData(payload)

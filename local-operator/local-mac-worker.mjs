@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFile } from "node:child_process"
-import { createPublicKey, randomBytes, verify } from "node:crypto"
+import { createHash, createPublicKey, randomBytes, verify } from "node:crypto"
 import { constants } from "node:fs"
 import { lstat, mkdir, open, realpath, rmdir } from "node:fs/promises"
 import { tmpdir, userInfo } from "node:os"
@@ -8,8 +8,7 @@ import { basename, dirname, join, resolve } from "node:path"
 import { pathToFileURL } from "node:url"
 import { promisify } from "node:util"
 import { normalizeDevelopmentRunId } from "./development-run-state.mjs"
-import { collaborationSha256, collaborationStableStringify } from "./software-factory-collaboration-contract.mjs"
-import { SOFTWARE_FACTORY_REMOTE_MAX_ENVELOPE_BYTES } from "./software-factory-remote-contract.mjs"
+import { canonicalRemoteJson as canonical, SOFTWARE_FACTORY_REMOTE_MAX_ENVELOPE_BYTES } from "./software-factory-remote-contract.mjs"
 import { MAC_WORKER_BASE_SHA, commitMacWorkerFixture, prepareMacWorkerFixture } from "./local-mac-worker-git.mjs"
 import { MAC_WORKER_SOURCE, runMacWorkerFixture, withMacWorkerProbeTarget } from "./local-mac-worker-sandbox.mjs"
 
@@ -20,7 +19,6 @@ const maxApprovalAgeMs = 5 * 60 * 1000
 const sha256 = /^[0-9a-f]{64}$/u
 const safeRoot = /^\/[A-Za-z0-9_./ -]+$/u
 const status = (code, outcome = "blocked") => ({ protocol, status: outcome, code })
-const canonical = collaborationStableStringify
 const exec = promisify(execFile)
 
 function exactKeys(value, keys) {
@@ -169,9 +167,10 @@ async function lookupJournal(root, job, requestHash, ownsLock = false) {
   }
 }
 
-function taskDeadline(task) {
+function taskDeadline(task, signal) {
   const expires = performance.now() + Math.max(0, Math.min(task.maxDurationMs, task.expiresAt - Date.now()))
   return {
+    signal,
     remaining: () => Math.floor(Math.min(expires - performance.now(), task.expiresAt - Date.now()))
   }
 }
@@ -182,7 +181,7 @@ function stopReason(deadline, signal) {
 }
 
 async function executeFixture(root, job, task, requestHash, { signal, scenario }) {
-  const deadline = taskDeadline(task)
+  const deadline = taskDeadline(task, signal)
   const active = join(root, "active")
   try {
     await mkdir(active, { mode: 0o700 })
@@ -213,7 +212,7 @@ async function executeFixture(root, job, task, requestHash, { signal, scenario }
     const location = await prepareMacWorkerFixture(job, task, deadline)
     let processEvidence
     const token = randomBytes(32).toString("hex")
-    const proc = await withMacWorkerProbeTarget(port => runMacWorkerFixture({
+    const proc = await withMacWorkerProbeTarget(deadline, port => runMacWorkerFixture({
       ...location, port, token, deadline, signal, scenario,
       recordProcess: async identity => {
         processEvidence = { ...identity, worktree: location.worktree, worktreeIdentity: location.identity }
@@ -240,8 +239,8 @@ async function executeFixture(root, job, task, requestHash, { signal, scenario }
       ...candidate
     }
     await writeRecord(job, "result.json", result)
-    // A candidate could have been recorded locally just as the deadline passed.
-    // Keep the lock latched and withhold success if completion is ambiguous.
+    // A verified candidate and its durable receipt must both precede this
+    // final check. Later lock retirement and stdout delivery are bookkeeping.
     if (result.status === "success" && stopReason(deadline, signal)) {
       return status("FINAL_ACKNOWLEDGMENT_UNCERTAIN", "uncertain")
     }
@@ -265,7 +264,7 @@ async function runLocalMacWorker(input, { root, mode, signal, scenario } = {}) {
   // separation, or a provider-enforced hard usage cap.
   if (mode === "smoke") return status("REAL_AGENT_SMOKE_PENDING")
   if (process.platform !== "darwin") return status("ISOLATION_UNAVAILABLE")
-  const requestHash = collaborationSha256(`${protocol}\n${canonical(task)}`)
+  const requestHash = createHash("sha256").update(`${protocol}\n${canonical(task)}`).digest("hex")
   const job = join(root, `job-${task.runId}`)
   try {
     const replay = await lookupJournal(root, job, requestHash)
