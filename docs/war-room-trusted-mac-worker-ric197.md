@@ -156,6 +156,12 @@ Experiment notes worth knowing: literal `/tmp` is **readable under `:minimal`** 
 - **Recovery** authenticates and compares the same bytes of the lock, takes over a torn `recovery.lock` only once it is old, and removes a stale recovery lock only if it is still the file judged stale. Residual: that last step narrows, but does not eliminate, a race between two operator-launched recoveries; run one at a time.
 - Tests: the duplicate-id race waits for the second caller to reach the gate, the running-expiry test asserts the agent was launched, and a stall timer is cleared.
 
+### Third round of CodeRabbit findings
+
+Addressed, each with a test: a process record without an identity token (the agent exited before the start-time lookup) stays valid and never matches a live process; the task is not delivered if an output-limit stop or an abort arrived while the stop markers were being read; candidate ownership comes from a journal record written **before** publishing (`publishing` phase), so recovery withdraws only a ref this task recorded, never an unrelated or symbolic ref, treats a failed lookup as inconclusive, and persists a failed withdrawal (`withdrawalPending`) so it is retried before any lock is released; recovery reads the lock before the journals and fails closed on a read error of `recovery.lock`; a concurrent retirement of an orphaned key link is tolerated; protected-file measurement enforces its limits on the bytes actually read; a failure after spawn now also scans the run directory before the lock can be released.
+
+Deliberately not done, and why: (1) a test seam between the `lstat` and `open` of an oversized protected file, to prove the `O_NOFOLLOW`/`O_NONBLOCK` flags with a FIFO. The flags and the handle-identity check are in the code and the swap-to-symlink case is covered through the tree walk; a seam would put test-only branches inside the evidence path. (2) A post-spawn **isolation snapshot** on the exceptional path: the survivor scan is now applied there, but the snapshot is not; an inconclusive survivor check keeps the lock, and a changed boundary is still caught on every normal path.
+
 ### In-process tool containment
 
 Driven by the real pinned `codex` binary, the exact reviewed argv and **a scripted loopback endpoint** (no provider, no model, no credential, no usage; a decoy `auth.json` and a placeholder API key). The script asks the agent's own tools to attack. This is credential-free containment evidence and **not** the real-agent acceptance smoke: it says nothing about how a real model behaves.

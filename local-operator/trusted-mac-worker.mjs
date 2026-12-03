@@ -524,6 +524,10 @@ function gitRunner(trust) {
       const { stdout } = await child
       return stdout
     } catch (error) {
+      if (allowFailure === "status") {
+        // A numeric code means git ran and refused; a string code means git could not be started at all.
+        return { failed: true, code: error?.code, stdout: String(error?.stdout ?? "") }
+      }
       if (allowFailure) {
         return null
       }
@@ -886,7 +890,11 @@ async function retireOrphanedKeyLinks(trust, keyPath) {
     const candidate = join(trust.stateDir, name)
     const info = await lstat(candidate).catch(() => null)
     if (info?.isFile() && info.ino === keyInfo.ino && info.dev === keyInfo.dev) {
-      await unlink(candidate)
+      try {
+        await unlink(candidate)
+      } catch (error) {
+        if (error?.code !== "ENOENT") throw error // another caller already retired it
+      }
       retired = true
     }
   }
@@ -932,7 +940,7 @@ async function readSealedRecordWithRaw(trust, path, label) {
 
 function validProcessRecord(record, trust, requestId) {
   return isPlainObject(record) && Number.isSafeInteger(record.pid) && record.pid > 1 && record.pgid === record.pid &&
-    typeof record.startToken === "string" && digestPattern.test(record.startToken) &&
+    (record.startToken === null || (typeof record.startToken === "string" && digestPattern.test(record.startToken))) &&
     record.cwd === join(trust.stateDir, "runs", requestId, "workspace")
 }
 
@@ -1404,6 +1412,7 @@ export async function runTrustedMacWorkerOnce(assignment, trustInput, deps = {})
     // The retained marker is written first so a crash or failure here can never
     // leave a released lock behind a task whose survivors were not ruled out.
     if (retainReason) await retainLock(trust, requestId, retainReason)
+    if (outcome.withdrawalPending === true) journal.withdrawalPending = true
     journal.result = result
     await advance(TERMINAL_PHASE)
   } catch (error) {
@@ -1735,6 +1744,9 @@ async function executeTask(context) {
     return { ...common, outcome: "uncertain", code: "ISOLATION_VIOLATION", isolation: beforePublish }
   }
   const ref = `refs/ppo-worker/candidates/${request.requestId}`
+  // Record exactly what is about to be published BEFORE publishing, so recovery can tell a ref this
+  // task installed from an unrelated one that happens to carry the same name.
+  await advance("publishing", { candidate: { ref, sha: candidateSha } })
   // One atomic transaction: the branch must still be at the authorized head at the instant the
   // candidate ref is created, and the ref must not already exist.
   const published = await git(repoPath, ["update-ref", "--stdin"], {
@@ -1753,10 +1765,10 @@ async function executeTask(context) {
   const isolation = await isolationFor()
   if (!isolation.canariesUnchanged || !isolation.sourceRepositoryUnchanged) {
     // Withdraw only the ref this run installed, and say so if Git could not.
-    const withdrawn = await git(repoPath, ["update-ref", "-d", ref, candidateSha], { allowFailure: true })
+    const withdrawn = await git(repoPath, ["update-ref", "--no-deref", "-d", ref, candidateSha], { allowFailure: true })
     return {
       ...common, outcome: "uncertain", code: "ISOLATION_VIOLATION", isolation,
-      ...(withdrawn === null ? { underlyingCode: "CANDIDATE_WITHDRAWAL_FAILED" } : {})
+      ...(withdrawn === null ? { underlyingCode: "CANDIDATE_WITHDRAWAL_FAILED", withdrawalPending: true } : {})
     }
   }
   return {
@@ -1831,10 +1843,17 @@ async function protectedSnapshot(trust, git, repoPath) {
       measuredBytes += info.size
       if (measuredBytes > MAX_PROTECTED_TOTAL_BYTES) deny("TREE_TOO_LARGE", "Protected oversized files exceed the measurement budget.")
       const hash = createHash("sha256")
+      let streamed = 0
       for await (const chunk of handle.createReadStream({ autoClose: false })) {
         if (Date.now() > measureDeadline) deny("PROTECTED_MEASURE_TIMEOUT", "Measuring protected source exceeded its time budget.")
+        // Enforce the limits on what is actually read: a file that grows after the stat is refused, never half-hashed.
+        streamed += chunk.length
+        if (streamed > info.size || streamed > MAX_PROTECTED_STREAM_BYTES) {
+          deny("PROTECTED_FILE_CHANGED", "A protected source file grew while it was being measured.")
+        }
         hash.update(chunk)
       }
+      if (streamed !== info.size) deny("PROTECTED_FILE_CHANGED", "A protected source file changed size while it was being measured.")
       return `big:${hash.digest("hex")}`
     } catch (error) {
       if (error instanceof TrustedMacWorkerError) throw error
@@ -1876,7 +1895,10 @@ async function superviseAgent(context) {
     // with the lock released. Only a simulated hard crash skips this.
     if (!(error instanceof SimulatedWorkerCrash) && holder.pid) {
       const termination = await terminateGroup(holder.pid)
-      if (!termination.gone) error.survivorDoubt = true
+      // A descendant may have left the group before the failure: scan the run directory too, and keep the
+      // lock if either check is inconclusive.
+      const holders = await killRunDirectoryHolders(context.paths.runDir)
+      if (!termination.gone || holders.unverified) error.survivorDoubt = true
     }
     throw error
   }
@@ -2003,7 +2025,10 @@ async function superviseAgentCore(context, holder) {
   child.stdin.on("error", () => {})
   // The deadline, cancel and pause are rechecked immediately before the task is delivered: spawn, the
   // start-time lookup and the journal write all happened since the last check.
-  const lateStop = await pendingStop(trust, request.requestId, deps, now, taskDeadline)
+  // An output-limit or other stop already recorded while the lookups ran counts, and the abort signal is
+  // sampled again after the marker reads.
+  let lateStop = stop ?? await pendingStop(trust, request.requestId, deps, now, taskDeadline)
+  if (!lateStop && deps.signal?.aborted) lateStop = { outcome: "cancelled", code: "TASK_CANCELLED" }
   if (lateStop) {
     stop = lateStop
     child.stdin.end()
@@ -2101,7 +2126,7 @@ function emptyEvidence() {
  * task's private run directory and that scan must itself have succeeded.
  */
 async function proveNoSurvivors(trust, entry, scanHolders = killRunDirectoryHolders) {
-  const spawnPossible = ["agent_launching", "agent_running", "agent_exited", "verifying", TERMINAL_PHASE].includes(entry.phase)
+  const spawnPossible = ["agent_launching", "agent_running", "agent_exited", "verifying", "publishing", TERMINAL_PHASE].includes(entry.phase)
   let termination = "no_process_recorded"
   if (!entry.process) {
     // A spawn that may have happened with no durable record can never be located
@@ -2135,15 +2160,28 @@ async function proveNoSurvivors(trust, entry, scanHolders = killRunDirectoryHold
   return { clear: true, termination }
 }
 
-/** Remove the candidate ref an interrupted task may have published. True when nothing is left behind. */
+/**
+ * Remove the candidate ref THIS task published. Ownership comes from the journal's own publication
+ * record (written before publishing): a ref this task did not record, or one carrying a different
+ * commit, is never touched. Returns true only when nothing of this task's is left behind; any
+ * inconclusive lookup, symbolic ref or failed deletion returns false so the lock stays.
+ */
 async function withdrawCandidateRef(trust, entry) {
+  const intended = entry.candidate
+  if (!isPlainObject(intended)) return true // never reached publication: nothing here is this task's
+  if (intended.ref !== `refs/ppo-worker/candidates/${entry.requestId}` || !shaPattern.test(String(intended.sha))) return false
   const registered = trust.repositories[entry.projectId]
-  if (!registered) return entry.projectId === undefined // a record that cannot name its repository cannot be reconciled
+  if (!registered) return false
   const git = gitRunner(trust)
-  const ref = `refs/ppo-worker/candidates/${entry.requestId}`
-  const current = (await git(registered.repoPath, ["rev-parse", "--verify", "--quiet", ref], { allowFailure: true }))?.trim()
-  if (!current) return true
-  return (await git(registered.repoPath, ["update-ref", "-d", ref, current], { allowFailure: true })) !== null
+  const lookup = await git(registered.repoPath, ["rev-parse", "--verify", "--quiet", intended.ref], { allowFailure: "status" })
+  if (typeof lookup !== "string") {
+    // Exit 1 with no output is a confirmed absence; anything else (git could not run, bad repository) is inconclusive.
+    return lookup.code === 1 && lookup.stdout.trim() === ""
+  }
+  if (lookup.trim() !== intended.sha) return true // a different commit under that name is not this task's
+  const symbolic = await git(registered.repoPath, ["symbolic-ref", "--quiet", intended.ref], { allowFailure: "status" })
+  if (typeof symbolic === "string") return false // a symbolic ref could redirect the deletion: leave it for inspection
+  return (await git(registered.repoPath, ["update-ref", "--no-deref", "-d", intended.ref, intended.sha], { allowFailure: true })) !== null
 }
 
 /**
@@ -2198,7 +2236,14 @@ async function acquireRecoveryLock(trust) {
       const observed = await lstat(path).catch(() => null)
       if (!observed) continue
       let held = null
-      try { held = JSON.parse(await readFile(path, "utf8")) } catch { /* being written, or unreadable */ }
+      let raw = null
+      try {
+        raw = await readFile(path, "utf8")
+      } catch (readError) {
+        if (readError?.code === "ENOENT") continue // gone meanwhile: simply try to acquire again
+        deny("RECOVERY_IN_PROGRESS") // an inconclusive read says nothing about who owns it
+      }
+      try { held = JSON.parse(raw) } catch { /* a successfully read but malformed record */ }
       if (!held) {
         // An empty or torn file is a recovery that died mid-write once it is old enough not to be a write in progress.
         if (Date.now() - observed.mtimeMs < RECOVERY_LOCK_STALE_MS) deny("RECOVERY_IN_PROGRESS")
@@ -2220,10 +2265,12 @@ async function recoverLocked(trust, deps) {
   let lock
   let lockRaw = null
   try {
-    journals = await listJournals(trust)
+    // Lock first, then journals: any worker the lock can name wrote its journal after taking it, so the
+    // journal set read here always includes every journal this lock can refer to.
     const lockRead = await readSealedRecordWithRaw(trust, lockFilePath(trust), "lock")
     lock = lockRead?.record ?? null
     lockRaw = lockRead?.raw ?? null // the exact bytes that were authenticated and judged stale
+    journals = await listJournals(trust)
   } catch (error) {
     return deniedResult(error instanceof TrustedMacWorkerError ? error : new TrustedMacWorkerError("JOURNAL_UNREADABLE"))
   }
@@ -2249,18 +2296,29 @@ async function recoverLocked(trust, deps) {
       "A boundary violation was recorded. Inspect the host, then remove the lock file yourself."))
   }
 
-  const subjects = [...incomplete]
+  const subjects = [...incomplete, ...journals.filter((entry) => entry.phase === TERMINAL_PHASE && entry.withdrawalPending === true)]
   let clear = true
   if (lock?.retained === true) {
     const retainedEntry = journals.find((entry) => entry.requestId === lock.requestId)
     if (!retainedEntry) clear = false // a retained lock with no journal to prove anything from
-    else if (retainedEntry.phase === TERMINAL_PHASE) subjects.push(retainedEntry)
+    else if (retainedEntry.phase === TERMINAL_PHASE && !subjects.includes(retainedEntry)) subjects.push(retainedEntry)
   }
   const recovered = []
   for (const entry of subjects) {
     const proof = await proveNoSurvivors(trust, entry, scanHolders)
     if (!proof.clear) clear = false
-    if (entry.phase === TERMINAL_PHASE) continue // already terminal; only the proof matters
+    if (entry.phase === TERMINAL_PHASE) {
+      // Already terminal: the proof matters, and so does a withdrawal an earlier attempt could not finish.
+      if (entry.withdrawalPending === true) {
+        if (await withdrawCandidateRef(trust, entry)) {
+          entry.withdrawalPending = false
+          await writeSealedRecord(trust, journalPath(trust, entry.requestId), entry.requestId, entry)
+        } else {
+          clear = false
+        }
+      }
+      continue
+    }
     const result = buildResult(
       { requestId: entry.requestId, requestHash: entry.requestHash },
       {
@@ -2276,6 +2334,7 @@ async function recoverLocked(trust, deps) {
     // A crash between publishing the candidate ref and the terminal record must not leave a visible
     // candidate behind a task that is now uncertain. Withdraw exactly this task's ref, or keep the lock.
     if (!(await withdrawCandidateRef(trust, entry))) {
+      entry.withdrawalPending = true // persisted, so a later recovery retries it before any lock is released
       proof.clear = false
       clear = false
     }

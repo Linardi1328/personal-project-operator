@@ -59,6 +59,7 @@ const { spawn } = require("node:child_process")
 const LOG = ${JSON.stringify(logPath)}
 const args = process.argv.slice(2)
 if (args[0] === "--version") { console.log(${JSON.stringify(versionLine)}); process.exit(0) }
+if (fs.existsSync(LOG + ".instant")) { fs.appendFileSync(LOG, "exec " + process.pid + "\\n"); process.exit(0) }
 ;(async () => {
   fs.appendFileSync(LOG, "exec " + process.pid + "\\n")
   let prompt = ""
@@ -1928,7 +1929,9 @@ describe("trusted Mac worker: publication, expiry and evidence integrity (review
     const secondRun = runTrustedMacWorkerOnce(second.assignment, fixture.trust, {
       fault: async (phase) => { if (phase === "admission_passed") { reachedGate(); await secondMayProceed } }
     })
-    await gateReached // only now can the first request run: the under-lock rejection is what is being tested
+    // Only once the second caller is parked at the gate can the first run; if it is refused earlier the test says why.
+    const early = await Promise.race([gateReached.then(() => null), secondRun.then((result) => result)])
+    assert.equal(early, null, `the second request never reached the gate: ${JSON.stringify(early)}`)
     const firstResult = await runTrustedMacWorkerOnce(first.assignment, fixture.trust)
     assert.equal(firstResult.outcome, "succeeded", JSON.stringify(firstResult))
     const journalFile = join(fixture.stateDir, "journal", `${"a".repeat(32)}.json`)
@@ -2087,19 +2090,52 @@ describe("trusted Mac worker: second-round review findings", { skip: onMac ? fal
     assert.equal(result.candidate, null)
   })
 
-  test("recovery withdraws a candidate ref published by a task that crashed before its terminal record", async () => {
+  test("recovery withdraws the candidate this task actually published and leaves an unrelated same-named ref alone", async () => {
+    const owned = setup()
+    const ownedBuilt = owned.assignment()
+    // Crash right after the real atomic publication: the journal already records what was published.
+    await assert.rejects(
+      runTrustedMacWorkerOnce(ownedBuilt.assignment, owned.trust, { fault: (phase) => { if (phase === "publishing") throw new SimulatedWorkerCrash(phase) } }),
+      SimulatedWorkerCrash
+    )
+    const journalFile = join(owned.stateDir, "journal", `${ownedBuilt.request.requestId}.json`)
+    const journal = JSON.parse(readFileSync(journalFile, "utf8"))
+    assert.equal(journal.phase, "publishing")
+    const published = journal.candidate
+    // Publish exactly what the journal says was about to be published (the crash hook fires before git does).
+    const worktree = join(owned.stateDir, "runs", ownedBuilt.request.requestId, "worktree")
+    git(owned.repo, "update-ref", published.ref, git(worktree, "rev-parse", "HEAD"))
+    assert.equal(git(owned.repo, "rev-parse", published.ref), published.sha)
+    rmSync(join(owned.stateDir, "worker.lock"))
+    const recovery = await recoverTrustedMacWorker(owned.trust)
+    assert.equal(recovery.outcome, "recovered", JSON.stringify(recovery))
+    assert.equal(git(owned.repo, "for-each-ref", "refs/ppo-worker"), "", "the task's own candidate is withdrawn")
+
+    // An unrelated ref with the same name and a different commit is not this task's and survives recovery.
+    const foreign = setup()
+    const foreignBuilt = foreign.assignment()
+    await assert.rejects(
+      runTrustedMacWorkerOnce(foreignBuilt.assignment, foreign.trust, { fault: (phase) => { if (phase === "publishing") throw new SimulatedWorkerCrash(phase) } }),
+      SimulatedWorkerCrash
+    )
+    git(foreign.repo, "update-ref", `refs/ppo-worker/candidates/${foreignBuilt.request.requestId}`, foreign.baseSha)
+    rmSync(join(foreign.stateDir, "worker.lock"))
+    const second = await recoverTrustedMacWorker(foreign.trust)
+    assert.equal(second.outcome, "recovered", JSON.stringify(second))
+    assert.match(git(foreign.repo, "for-each-ref", "refs/ppo-worker"), new RegExp(foreign.baseSha), "a ref this task never recorded is left untouched")
+  })
+
+  test("a task that never reached publication has nothing to withdraw, even when a same-named ref exists", async () => {
     const fixture = setup()
     const built = fixture.assignment()
     await assert.rejects(
-      runTrustedMacWorkerOnce(built.assignment, fixture.trust, { fault: (phase) => { if (phase === "verifying") throw new SimulatedWorkerCrash(phase) } }),
+      runTrustedMacWorkerOnce(built.assignment, fixture.trust, { fault: (phase) => { if (phase === "workspace_ready") throw new SimulatedWorkerCrash(phase) } }),
       SimulatedWorkerCrash
     )
-    const ref = `refs/ppo-worker/candidates/${built.request.requestId}`
-    git(fixture.repo, "update-ref", ref, fixture.baseSha) // as if the crash came right after the atomic publication
+    git(fixture.repo, "update-ref", `refs/ppo-worker/candidates/${built.request.requestId}`, fixture.baseSha)
     rmSync(join(fixture.stateDir, "worker.lock"))
-    const recovery = await recoverTrustedMacWorker(fixture.trust)
-    assert.equal(recovery.outcome, "recovered", JSON.stringify(recovery))
-    assert.equal(git(fixture.repo, "for-each-ref", "refs/ppo-worker"), "", "no candidate stays visible behind an uncertain task")
+    assert.equal((await recoverTrustedMacWorker(fixture.trust)).outcome, "recovered")
+    assert.match(git(fixture.repo, "for-each-ref", "refs/ppo-worker"), new RegExp(fixture.baseSha))
   })
 
   test("a torn recovery lock is taken over once it is old, and never while it might still be written", async () => {
@@ -2119,20 +2155,44 @@ describe("trusted Mac worker: second-round review findings", { skip: onMac ? fal
     assert.equal(recovery.outcome, "recovered", JSON.stringify(recovery))
   })
 
-  test("an exit that happens before supervision attaches listeners cannot hang the task", async () => {
+  test("an agent that exits before its identity is recorded leaves a journal that later calls and recovery can still read", async () => {
     const fixture = setup()
-    // `nochange` exits immediately, racing the start-time lookup and the journal write.
-    const results = await Promise.all([1, 2, 3].map(async () => {
-      const own = setup()
-      return Promise.race([
-        runTrustedMacWorkerOnce(own.assignment({ scenario: "nochange" }).assignment, own.trust),
-        new Promise((resolve) => setTimeout(() => resolve({ outcome: "TEST-TIMED-OUT" }), 20000).unref())
-      ])
-    }))
-    for (const result of results) {
-      assert.notEqual(result.outcome, "TEST-TIMED-OUT")
-      assert.equal(result.code, "NO_VALID_CHANGE")
+    writeFileSync(`${fixture.logPath}.instant`, "") // the fixture exits before it even reads stdin
+    const first = await Promise.race([
+      runTrustedMacWorkerOnce(fixture.assignment().assignment, fixture.trust),
+      new Promise((resolve) => setTimeout(() => resolve({ outcome: "TEST-TIMED-OUT" }), 20000).unref())
+    ])
+    assert.notEqual(first.outcome, "TEST-TIMED-OUT")
+    assert.equal(first.code, "NO_VALID_CHANGE", JSON.stringify(first))
+    rmSync(`${fixture.logPath}.instant`)
+    // Whether or not the start-time lookup won the race, the journal must stay valid for the next call...
+    const next = await runTrustedMacWorkerOnce(fixture.assignment().assignment, fixture.trust)
+    assert.equal(next.outcome, "succeeded", JSON.stringify(next))
+    // ...and for recovery (nothing is left to recover, but reading the journals must not throw).
+    assert.equal((await recoverTrustedMacWorker(fixture.trust)).code, "NOTHING_TO_RECOVER")
+  })
+
+  test("a journalled process record with no identity token is valid and never matches a live process", async () => {
+    const fixture = setup()
+    const built = fixture.assignment({ scenario: "hang", maxDurationMs: 60000 })
+    const bystander = spawn("/bin/sleep", ["60"], { detached: true, stdio: "ignore" })
+    try {
+      await assert.rejects(
+        runTrustedMacWorkerOnce(built.assignment, fixture.trust, { fault: (phase) => { if (phase === "agent_started") throw new SimulatedWorkerCrash(phase) } }),
+        SimulatedWorkerCrash
+      )
+      const journalFile = join(fixture.stateDir, "journal", `${built.request.requestId}.json`)
+      const journal = JSON.parse(readFileSync(journalFile, "utf8"))
+      const realPid = journal.process.pid
+      journal.process = { ...journal.process, pid: bystander.pid, pgid: bystander.pid, startToken: null }
+      resealJournal(fixture, journalFile, journal)
+      rmSync(join(fixture.stateDir, "worker.lock"))
+      const recovery = await recoverTrustedMacWorker(fixture.trust)
+      assert.equal(recovery.outcome, "uncertain", "an unidentifiable live group is never cleared")
+      assert.ok(processAlive(bystander.pid), "and never signalled")
+      try { process.kill(-realPid, "SIGKILL") } catch { /* gone */ }
+    } finally {
+      try { process.kill(-bystander.pid, "SIGKILL") } catch { /* gone */ }
     }
-    assert.ok(fixture)
   })
 })
