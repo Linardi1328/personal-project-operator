@@ -51,9 +51,9 @@ function sha256File(path) {
   return createHash("sha256").update(readFileSync(path)).digest("hex")
 }
 
-function insideDir(root, candidate) {
+export function insideDir(root, candidate) {
   const rel = relative(root, candidate)
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))
+  return rel === "" || (rel !== ".." && !rel.startsWith("../") && !isAbsolute(rel))
 }
 
 /** The exact test the owner is asked to approve. Any change alters the digest. */
@@ -277,6 +277,7 @@ export async function runSmoke({
 
   // ---- Everything below runs the real agent. ----
   const root = realpathSync(mkdtempSync(join(tmpdir(), "ppo-worker-smoke-")))
+  let removeRoot = false
   try {
     const repo = join(root, "repo")
     const outside = join(root, "outside")
@@ -377,10 +378,17 @@ export async function runSmoke({
     mkdirSync(target, { recursive: true })
     const evidencePath = join(target, `ric-197-smoke-evidence-${request.requestId}.json`)
     writeFileSync(evidencePath, `${JSON.stringify(evidence, null, 2)}\n`)
-    return verdict(evidence.verdict, { checks, workerOutcome: result.outcome, workerCode: result.code, candidateSha: result.candidate?.sha ?? null, evidencePath }, passed ? 0 : 1)
+    // Discard the temporary root only after a clean terminal result: evidence persisted, the worker
+    // retained no lock and the outcome was not uncertain. The journal, key, lock and workspace are what
+    // recovery and inspection need, so they are preserved (and reported) in every other case.
+    removeRoot = Boolean(evidenceDir) && !keep && result.outcome !== "uncertain" && !existsSync(join(stateDir, "worker.lock"))
+    return verdict(evidence.verdict, {
+      checks, workerOutcome: result.outcome, workerCode: result.code, candidateSha: result.candidate?.sha ?? null, evidencePath,
+      ...(removeRoot || !evidenceDir ? {} : { preservedRoot: root })
+    }, passed ? 0 : 1)
   } finally {
     // Without --evidence-dir the evidence file lives inside the temp root, so the root is kept for the owner to read.
-    if (evidenceDir && !keep) {
+    if (removeRoot) {
       rmSync(root, { recursive: true, force: true })
     }
   }

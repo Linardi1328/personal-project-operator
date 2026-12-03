@@ -13,6 +13,7 @@ import {
   SMOKE_TASK,
   buildSmokePlan,
   fingerprintOf,
+  insideDir,
   loadSmokeOwnerKey,
   runSmoke,
   signSmokeApproval,
@@ -250,6 +251,15 @@ describe("real-agent smoke harness (never simulates)", () => {
     assert.deepEqual(SMOKE_TASK.expectedChangedPaths, ["src/greeting.mjs"])
     assert.ok(Object.values(OFFICIAL_CODEX_RELEASES).every((hash) => /^[a-f0-9]{64}$/u.test(hash)))
     assert.equal(createHash("sha256").update("x").digest("hex").length, 64)
+  })
+
+  test("a home-directory child whose name merely begins with two dots is still inside the home (reviewer defect)", () => {
+    assert.equal(insideDir("/home/u", "/home/u/..codex-pin/codex"), true)
+    assert.equal(insideDir("/home/u", "/home/u/.codex-pin/codex"), true)
+    assert.equal(insideDir("/home/u", "/home/u"), true)
+    assert.equal(insideDir("/home/u", "/home/other/codex"), false)
+    assert.equal(insideDir("/home/u", "/home/u/../other/codex"), false)
+    assert.equal(insideDir("/home/u", "/opt/codex"), false)
   })
 
   test("rejects malformed usage", () => {

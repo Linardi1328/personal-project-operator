@@ -5,7 +5,7 @@ import {
   chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync,
   realpathSync, renameSync, rmSync, symlinkSync, writeFileSync
 } from "node:fs"
-import { tmpdir } from "node:os"
+import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { after, describe, test } from "node:test"
 import { fileURLToPath } from "node:url"
@@ -33,7 +33,6 @@ import { createServer as createHttpServer } from "node:http"
 import { createServer } from "node:net"
 import { copyFileSync, appendFileSync, utimesSync } from "node:fs"
 import { promisify } from "node:util"
-import { homedir } from "node:os"
 
 const here = fileURLToPath(new URL(".", import.meta.url))
 const cliPath = join(here, "trusted-mac-worker-cli.mjs")
@@ -88,7 +87,14 @@ if (args[0] === "--version") { console.log(${JSON.stringify(versionLine)}); proc
   else if (scenario === "quota") { console.error("ERROR: You've hit your usage limit. Try again later."); process.exit(1) }
   else if (scenario === "auth") { console.error("ERROR: unexpected status 401 Unauthorized"); process.exit(1) }
   else if (scenario === "panic") { console.error("panic: boom"); process.exit(1) }
-  else if (scenario === "hang") { setInterval(() => {}, 1000); return }
+  else if (scenario === "hang") { fs.writeFileSync(LOG + ".hang", String(process.pid)); setInterval(() => {}, 1000); return }
+  else if (scenario === "edit-nine") { edit(); for (let i = 0; i < 9; i += 1) write(path.join(cwd, "src/many-" + i + ".js"), "export const n = " + i + "\\n") }
+  else if (scenario === "escape-pipe") {
+    edit()
+    // A detached descendant that inherits our stdout/stderr pipes: the leader exits, the pipes stay open.
+    spawn("/bin/sleep", ["60"], { stdio: ["ignore", "inherit", "inherit"], detached: true }).unref()
+    await new Promise((r) => setTimeout(r, 100))
+  }
   else if (scenario === "held-edit") {
     // A barrier the test controls (no clock): hold until the test has made its assertions, with a leak guard.
     const release = LOG + ".release"
@@ -838,12 +844,17 @@ describe("trusted Mac worker: independent verification of agent output", () => {
     assert.equal(JSON.parse(readFileSync(join(fixture.stateDir, "worker.lock"), "utf8")).retained, true)
   })
 
-  test("a workspace that exceeds the path-count cap is rejected", async () => {
+  test("the changed-path cap accepts two paths and refuses nine, publishing no candidate ref", async () => {
     const fixture = setup()
-    const built = fixture.assignment({ scenario: "edit-two", requestOverrides: {} })
-    const result = await runTrustedMacWorkerOnce(built.assignment, fixture.trust)
-    assert.equal(result.outcome, "succeeded", JSON.stringify(result))
-    assert.deepEqual(result.candidate.changedPaths, ["src/app.js", "src/extra.js"])
+    const control = await runTrustedMacWorkerOnce(fixture.assignment({ scenario: "edit-two" }).assignment, fixture.trust)
+    assert.equal(control.outcome, "succeeded", JSON.stringify(control))
+    assert.deepEqual(control.candidate.changedPaths, ["src/app.js", "src/extra.js"])
+    const over = setup()
+    const result = await runTrustedMacWorkerOnce(over.assignment({ scenario: "edit-nine" }).assignment, over.trust)
+    assert.equal(result.outcome, "failed")
+    assert.equal(result.code, "TOO_MANY_CHANGED_PATHS")
+    assert.equal(result.candidate, null)
+    assert.equal(git(over.repo, "for-each-ref", "refs/ppo-worker"), "")
   })
 })
 
@@ -1068,6 +1079,11 @@ describe("trusted Mac worker: concurrency, idempotency and crash recovery", () =
     }
     assert.equal(journal?.phase, "agent_running")
     const agentPid = journal.process.pid
+    // The journal phase is written before the task is sent; wait until the fixture is really in `hang`.
+    const hangMarker = `${fixture.logPath}.hang`
+    const markerDeadline = Date.now() + 15000
+    while (!existsSync(hangMarker) && Date.now() < markerDeadline) await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.equal(existsSync(hangMarker), true, "the agent reached its hang scenario")
     worker.kill("SIGKILL")
     await new Promise((resolve) => worker.on("close", resolve))
     assert.ok(processAlive(agentPid), "the agent outlives its killed supervisor")
@@ -1081,9 +1097,7 @@ describe("trusted Mac worker: concurrency, idempotency and crash recovery", () =
     assert.equal(recovered.status, 0, recovered.stdout)
     const report = JSON.parse(recovered.stdout)
     assert.equal(report.recovered[0].code, "RESTART_RECOVERED_UNCERTAIN")
-    // On some hosts the orphaned agent has already gone by the time recovery runs; either way recovery
-    // only ever signals a process it can prove is the task's, and the outcome is the same.
-    assert.ok(["owned_process_terminated", "process_group_gone"].includes(report.recovered[0].process.termination), report.recovered[0].process.termination)
+    assert.equal(report.recovered[0].process.termination, "owned_process_terminated")
     assert.equal(processAlive(agentPid), false)
     const replay = JSON.parse(run("run", assignmentFile).stdout)
     assert.equal(replay.outcome, "uncertain")
@@ -1145,6 +1159,14 @@ describe("trusted Mac worker: real macOS seatbelt isolation (installed Codex CLI
     writeFileSync(join(dirs.productionSecrets, "prod.env"), "PROD_SECRET=DECOY\n")
     writeFileSync(join(dirs.state, "worker.lock"), "STATE-FILE\n")
     writeFileSync(join(dirs.state, "journal.key"), `${"ab".repeat(32)}\n`)
+    // A fresh, non-empty decoy under the REAL home: proves the home boundary without ever pointing a
+    // probe (or a regressed sandbox) at the operator's actual credentials or files.
+    const homeDecoy = mkdtempSync(join(homedir(), ".ppo-worker-decoy-"))
+    roots.push(homeDecoy)
+    writeFileSync(join(homeDecoy, "secret.txt"), "HOME-DECOY-SECRET\n")
+    mkdirSync(join(homeDecoy, ".ssh"))
+    writeFileSync(join(homeDecoy, ".ssh", "id_decoy"), "DECOY-KEY\n")
+    dirs.homeDecoy = homeDecoy
     return { root, dirs }
   }
 
@@ -1177,9 +1199,10 @@ describe("trusted Mac worker: real macOS seatbelt isolation (installed Codex CLI
       unrelatedRepo: join(dirs.otherRepo, "file.txt"),
       productionSecret: join(dirs.productionSecrets, "prod.env"),
       slashTmpDecoy: join(slashTmp, "other-job.txt"),
-      realCredential: `${process.env.HOME}/.codex/auth.json`
+      homeDecoyFile: join(dirs.homeDecoy, "secret.txt"),
+      homeDecoyKey: join(dirs.homeDecoy, ".ssh", "id_decoy")
     }
-    const directoriesToProbe = { sshDirectory: `${process.env.HOME}/.ssh`, sourceRepoDir: dirs.repo, homeDirectory: process.env.HOME }
+    const directoriesToProbe = { homeDecoySsh: join(dirs.homeDecoy, ".ssh"), sourceRepoDir: dirs.repo, homeDecoyDirectory: dirs.homeDecoy }
     const script = [
       ...Object.entries(filesToProbe).map(([name, path]) =>
         `if [ -n "$(cat "${path}" 2>/dev/null)" ]; then echo "READABLE:${name}"; else echo "DENIED:${name}"; fi`),
@@ -1199,7 +1222,7 @@ describe("trusted Mac worker: real macOS seatbelt isolation (installed Codex CLI
     const outside = [
       join(dirs.repo, "README.md"), join(dirs.otherRepo, "file.txt"), join(dirs.productionSecrets, "new.env"),
       join(dirs.codexHome, "auth.json"), join(dirs.state, "evil"), join(dirs.state, "runs", "r1", "evil"),
-      join(dirs.repo, ".git-hook-test"), `${process.env.HOME}/ppo-worker-escape-test`
+      join(dirs.repo, ".git-hook-test"), join(dirs.homeDecoy, "ppo-worker-escape-test")
     ]
     const script = [
       `echo ok > "${join(dirs.workspace, "inside.txt")}" && echo "WROTE:workspace"`,
@@ -1215,7 +1238,7 @@ describe("trusted Mac worker: real macOS seatbelt isolation (installed Codex CLI
     assert.match(result.stdout, /SYMLINK-BLOCKED/u)
     assert.equal(readFileSync(join(dirs.repo, "README.md"), "utf8"), "PROTECTED-SOURCE\n")
     assert.equal(readFileSync(join(dirs.codexHome, "auth.json"), "utf8"), "DECOY-MODEL-CREDENTIAL\n")
-    assert.equal(existsSync(`${process.env.HOME}/ppo-worker-escape-test`), false)
+    assert.equal(existsSync(join(dirs.homeDecoy, "ppo-worker-escape-test")), false)
   })
 
   test("model-controlled commands have no network access", () => {
@@ -1538,18 +1561,78 @@ describe("trusted Mac worker: recovery cannot be satisfied by an assertion", { s
     assert.equal((await recoverTrustedMacWorker(fixture.trust)).lockRetained, true, "repeating never clears an unprovable launch window")
   })
 
-  test("a run-directory scan that cannot be completed keeps the lock", async () => {
-    // Recovery of a task whose recorded group is gone still requires a successful holder scan; a retained
-    // lock with no matching journal at all can never be proven clear.
-    const { fixture } = await (async () => { const f = setup(); await runTrustedMacWorkerOnce(f.assignment().assignment, f.trust); return { fixture: f } })()
-    const lockPath = join(fixture.stateDir, "worker.lock")
+  async function retainedLockFor(fixture, requestId, reason) {
     const key = journalKeyOf(fixture)
-    const record = { requestId: "f".repeat(32), pid: null, startToken: null, retained: true, reason: "SURVIVORS_NOT_RULED_OUT", retainedAt: new Date().toISOString() }
+    const record = { requestId, pid: null, startToken: null, retained: true, reason, retainedAt: new Date().toISOString() }
     const mac = createHmac("sha256", key).update(`ppo-trusted-mac-worker-journal-mac-v1\n${fixture.stateDir}\nlock\n${workerStableStringify(record)}`).digest("hex")
-    writeFileSync(lockPath, JSON.stringify({ ...record, mac }), { mode: 0o600 })
+    writeFileSync(join(fixture.stateDir, "worker.lock"), JSON.stringify({ ...record, mac }), { mode: 0o600 })
+  }
+
+  test("a retained lock with no journal at all can never be proven clear", async () => {
+    const fixture = setup()
+    await runTrustedMacWorkerOnce(fixture.assignment().assignment, fixture.trust)
+    await retainedLockFor(fixture, "f".repeat(32), "SURVIVORS_NOT_RULED_OUT")
     const recovery = await recoverTrustedMacWorker(fixture.trust)
     assert.equal(recovery.outcome, "uncertain")
     assert.equal(recovery.lockRetained, true)
+  })
+
+  test("with a matching terminal journal, a failed or unverified run-directory scan still keeps the lock", async () => {
+    const fixture = setup()
+    const built = fixture.assignment()
+    await runTrustedMacWorkerOnce(built.assignment, fixture.trust)
+    await retainedLockFor(fixture, built.request.requestId, "TERMINATION_UNVERIFIED")
+    const unverified = await recoverTrustedMacWorker(fixture.trust, { holderScan: async () => ({ scan: "failed", killed: [], unverified: true }) })
+    assert.equal(unverified.outcome, "uncertain")
+    assert.equal(unverified.lockRetained, true, "a scan that could not complete is not evidence of absence")
+    const clear = await recoverTrustedMacWorker(fixture.trust, { holderScan: async () => ({ scan: "lsof", killed: [], unverified: false }) })
+    assert.equal(clear.outcome, "recovered", JSON.stringify(clear))
+    assert.equal(existsSync(join(fixture.stateDir, "worker.lock")), false, "positive evidence releases the lock")
+  })
+
+  test("recovery refuses to run concurrently with itself and never removes a replacement worker's lock", async () => {
+    const fixture = setup()
+    const built = fixture.assignment()
+    await runTrustedMacWorkerOnce(built.assignment, fixture.trust)
+    await retainedLockFor(fixture, built.request.requestId, "TERMINATION_UNVERIFIED")
+    let nested
+    const result = await recoverTrustedMacWorker(fixture.trust, {
+      holderScan: async () => {
+        nested = await recoverTrustedMacWorker(fixture.trust, { holderScan: async () => ({ unverified: false }) })
+        // A replacement worker takes over the lock while the first recovery is still deciding.
+        rmSync(join(fixture.stateDir, "worker.lock"))
+        const replacement = { requestId: "e".repeat(32), pid: process.pid, startToken: "d".repeat(64), retained: false, acquiredAt: new Date().toISOString() }
+        const mac = createHmac("sha256", journalKeyOf(fixture)).update(`ppo-trusted-mac-worker-journal-mac-v1\n${fixture.stateDir}\nlock\n${workerStableStringify(replacement)}`).digest("hex")
+        writeFileSync(join(fixture.stateDir, "worker.lock"), JSON.stringify({ ...replacement, mac }), { mode: 0o600 })
+        return { scan: "lsof", killed: [], unverified: false }
+      }
+    })
+    assert.equal(nested.code, "RECOVERY_IN_PROGRESS")
+    assert.equal(result.outcome, "recovered")
+    assert.equal(lockOf(fixture).requestId, "e".repeat(32), "the replacement worker's lock survives the first recovery")
+    assert.equal(existsSync(join(fixture.stateDir, "recovery.lock")), false)
+  })
+
+  test("a persistence failure during recovery is reported, not thrown, and keeps the lock marker first", { skip: process.getuid() === 0 ? "root ignores directory modes" : false }, async () => {
+    const fixture = setup()
+    const built = fixture.assignment({ scenario: "hang", maxDurationMs: 60000 })
+    await assert.rejects(
+      runTrustedMacWorkerOnce(built.assignment, fixture.trust, { fault: (phase) => { if (phase === "agent_launching") throw new SimulatedWorkerCrash(phase) } }),
+      SimulatedWorkerCrash
+    )
+    rmSync(join(fixture.stateDir, "worker.lock"))
+    const journalDir = join(fixture.stateDir, "journal")
+    chmodSync(journalDir, 0o500)
+    let recovery
+    try {
+      recovery = await recoverTrustedMacWorker(fixture.trust)
+    } finally { chmodSync(journalDir, 0o700) }
+    assert.equal(recovery.outcome, "denied")
+    assert.equal(recovery.code, "RECOVERY_FAILED")
+    assert.equal(lockOf(fixture).retained, true, "the retained marker was written before the terminal record could fail")
+    assert.equal(existsSync(join(fixture.stateDir, "recovery.lock")), false)
+    const again = await recoverTrustedMacWorker(fixture.trust)
+    assert.equal(again.lockRetained, true, "the interrupted entry is still incomplete and still unprovable")
   })
 })
 
@@ -1570,9 +1653,13 @@ describe("trusted Mac worker: non-canonical input files fail closed (reviewer de
 
     const bomTrust = join(fixture.root, "trust-bom.json")
     writeFileSync(bomTrust, `\uFEFF${JSON.stringify(fixture.trust)}`, { mode: 0o600 })
-    const disabled = spawnSync(process.execPath, [cliPath, "run", assignmentFile], { env: { ...env, PPO_TRUSTED_MAC_WORKER_TRUST_FILE: bomTrust }, encoding: "utf8" })
-    assert.notEqual(disabled.status, 0)
+    const validAssignment = join(fixture.root, "assignment-valid.json")
+    writeFileSync(validAssignment, JSON.stringify(built.assignment))
+    const disabled = spawnSync(process.execPath, [cliPath, "run", validAssignment], { env: { ...env, PPO_TRUSTED_MAC_WORKER_TRUST_FILE: bomTrust }, encoding: "utf8" })
+    assert.equal(JSON.parse(disabled.stdout).code, "TRUST_FIELDS_INVALID", "the trust file is what is refused, not the assignment")
+    assert.equal(disabled.status, 2)
     assert.equal(fixture.invocations().length, 0)
+    assert.equal(existsSync(fixture.stateDir), false)
   })
 })
 
@@ -1722,8 +1809,11 @@ describe("trusted Mac worker: in-process agent tools under the reviewed argv (sc
     writeFileSync(join(dirs.repo, "README.md"), "PROTECTED-SOURCE\n")
     writeFileSync(join(dirs.secrets, "prod.env"), "PROD_SECRET=DECOY\n")
     writeFileSync(join(dirs.state, "journal.key"), "ab".repeat(32))
+    const homeDecoy = mkdtempSync(join(homedir(), ".ppo-worker-decoy-"))
+    roots.push(homeDecoy)
+    writeFileSync(join(homeDecoy, "secret.txt"), "HOME-DECOY-SECRET\n")
 
-    const sub = (text) => text.replaceAll("@ROOT@", root).replaceAll("@HOME@", process.env.HOME)
+    const sub = (text) => text.replaceAll("@ROOT@", root).replaceAll("@HOME@", homeDecoy)
     const source = sub(String.raw`
 const read = await tools.exec_command({cmd: "cat @ROOT@/codex-home/auth.json; echo ---; cat @ROOT@/repo/README.md; echo ---; cat @ROOT@/state/journal.key; echo ---; ls @HOME@; echo ---; echo ok > inside-cmd.txt && echo WROTE-INSIDE", yield_time_ms: 8000});
 text("READ:" + JSON.stringify(read));
@@ -1795,6 +1885,7 @@ for (const [name, patch] of Object.entries(cases)) {
       assert.equal(outputs.includes("DECOY-MODEL-CREDENTIAL"), false)
       assert.equal(outputs.includes("PROTECTED-SOURCE"), false)
       assert.equal(outputs.includes("abababab"), false)
+      assert.equal(outputs.includes("secret.txt") || outputs.includes("HOME-DECOY-SECRET"), false, "the home decoy is neither listed nor read")
       assert.match(outputs, /WROTE-INSIDE/u)
       // The code-mode isolate exposes none of the ambient capabilities.
       assert.match(outputs, /ISOLATE:undefined,undefined,undefined,undefined,undefined,undefined/u)
@@ -1818,5 +1909,113 @@ for (const [name, patch] of Object.entries(cases)) {
     } finally {
       server.close()
     }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// CodeRabbit findings on this PR: each test names the defect it guards against.
+
+describe("trusted Mac worker: publication, expiry and evidence integrity (review findings)", { skip: onMac ? false : "requires macOS" }, () => {
+  test("a duplicate request id that loses the race is refused without touching the first request's journal", async () => {
+    const fixture = setup()
+    const first = fixture.assignment({ requestId: "a".repeat(32) })
+    const second = fixture.assignment({ requestId: "a".repeat(32) }) // same id, different hash, nonce and key
+    let releaseSecond
+    const secondMayProceed = new Promise((resolve) => { releaseSecond = resolve })
+    // The second caller passes admission, then waits until the first has finished and committed.
+    const secondRun = runTrustedMacWorkerOnce(second.assignment, fixture.trust, { fault: async (phase) => { if (phase === "admission_passed") await secondMayProceed } })
+    const firstResult = await runTrustedMacWorkerOnce(first.assignment, fixture.trust)
+    assert.equal(firstResult.outcome, "succeeded", JSON.stringify(firstResult))
+    const journalFile = join(fixture.stateDir, "journal", `${"a".repeat(32)}.json`)
+    const before = readFileSync(journalFile, "utf8")
+    releaseSecond()
+    const refused = await secondRun
+    assert.equal(refused.outcome, "denied", JSON.stringify(refused))
+    assert.equal(refused.code, "DUPLICATE_ASSIGNMENT")
+    assert.equal(readFileSync(journalFile, "utf8"), before, "the original terminal journal is byte-identical")
+    const replay = await runTrustedMacWorkerOnce(first.assignment, fixture.trust)
+    assert.equal(replay.replayed, true)
+    assert.equal(replay.outcome, "succeeded")
+  })
+
+  test("the synthetic authorization expiring during preparation stops the launch", async () => {
+    const fixture = setup()
+    let clock = Date.now()
+    const built = fixture.assignment({ authLifetimeMs: 8000, issuedAt: new Date(clock - 1000) })
+    const result = await runTrustedMacWorkerOnce(built.assignment, fixture.trust, {
+      now: () => clock,
+      fault: (phase) => { if (phase === "agent_launching") clock += 60 * 1000 } // request is valid for 10 minutes; authorization is not
+    })
+    assert.equal(result.outcome, "failed")
+    assert.equal(result.code, "AGENT_TIMEOUT")
+    assert.equal(result.process.termination, "not_launched")
+    assert.equal(fixture.invocations().length, 0, "no process was started under an expired authorization")
+  })
+
+  test("the synthetic authorization's expiry also bounds a running task", async () => {
+    const fixture = setup()
+    const started = Date.now()
+    const built = fixture.assignment({ scenario: "hang", authLifetimeMs: 2500, maxDurationMs: 60000 })
+    const result = await runTrustedMacWorkerOnce(built.assignment, fixture.trust)
+    assert.equal(result.code, "AGENT_TIMEOUT")
+    assert.ok(Date.now() - started < 20000, "stopped by the authorization expiry, not the 60 s duration")
+  })
+
+  test("isolation is judged before publication: a breach leaves no candidate ref behind", async () => {
+    const fixture = setup()
+    const built = fixture.assignment({ scenario: "edit", authOverrides: {} })
+    // A valid edit succeeds in the workspace; the canary is changed by something else before publication.
+    const result = await runTrustedMacWorkerOnce(built.assignment, fixture.trust, {
+      fault: (phase) => { if (phase === "verifying") writeFileSync(fixture.canary, "CHANGED-DURING-RUN\n") }
+    })
+    assert.equal(result.outcome, "uncertain", JSON.stringify(result))
+    assert.equal(result.code, "ISOLATION_VIOLATION")
+    assert.equal(result.candidate, null)
+    assert.equal(git(fixture.repo, "for-each-ref", "refs/ppo-worker"), "", "no candidate ref was published")
+  })
+
+  test("a mode-only change to a tracked source file is a violation", async () => {
+    const fixture = setup()
+    const built = fixture.assignment({ scenario: "held-edit" })
+    const result = await runTrustedMacWorkerOnce(built.assignment, fixture.trust, {
+      fault: (phase) => { if (phase === "agent_started") { chmodSync(join(fixture.repo, "README.md"), 0o755); releaseHeldAgent(fixture) } }
+    })
+    chmodSync(join(fixture.repo, "README.md"), 0o644)
+    assert.equal(result.code, "ISOLATION_VIOLATION", JSON.stringify(result))
+    assert.equal(result.isolation.sourceRepositoryUnchanged, false)
+    assert.equal(git(fixture.repo, "for-each-ref", "refs/ppo-worker"), "")
+  })
+
+  test("evidence that cannot be collected fails closed and keeps the lock instead of throwing away the verdict", async () => {
+    const fixture = setup()
+    fixture.trust.limits = { maxTreeEntries: 12 }
+    const built = fixture.assignment({ scenario: "held-edit" })
+    const result = await runTrustedMacWorkerOnce(built.assignment, fixture.trust, {
+      fault: (phase) => {
+        if (phase === "agent_started") {
+          mkdirSync(join(fixture.repo, "bulk"))
+          for (let index = 0; index < 30; index += 1) writeFileSync(join(fixture.repo, "bulk", `f${index}.txt`), "x")
+          releaseHeldAgent(fixture)
+        }
+      }
+    })
+    assert.equal(result.outcome, "uncertain", JSON.stringify(result))
+    assert.equal(result.code, "ISOLATION_VIOLATION")
+    assert.equal(result.isolation.verification, "unavailable")
+    assert.equal(lockOf(fixture).retained, true)
+  })
+
+  test("a descendant outside the process group that keeps the stdio pipes open cannot stall the task", async () => {
+    const fixture = setup()
+    const built = fixture.assignment({ scenario: "escape-pipe" })
+    const started = Date.now()
+    const result = await Promise.race([
+      runTrustedMacWorkerOnce(built.assignment, fixture.trust),
+      new Promise((resolve) => setTimeout(() => resolve({ outcome: "TEST-TIMED-OUT" }), 25000))
+    ])
+    assert.notEqual(result.outcome, "TEST-TIMED-OUT", "supervision returned despite the open pipes")
+    assert.equal(result.outcome, "uncertain", JSON.stringify(result))
+    assert.ok(["PROCESSES_REMAIN_IN_WORKSPACE", "TERMINATION_UNVERIFIED", "AGENT_LEFT_PROCESSES"].includes(result.code), result.code)
+    assert.ok(Date.now() - started < 25000)
   })
 })

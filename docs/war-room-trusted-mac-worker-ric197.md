@@ -135,6 +135,18 @@ Experiment notes worth knowing: literal `/tmp` is **readable under `:minimal`** 
 - Smoke fixture plants a repo-local `.codex/config.toml` `notify` hook and requires that it never ran.
 - Known and unchanged: lost-ack replay requires a still-valid envelope (the result stays in the journal); `git worktree add` metadata is not pruned from the source repository; redaction patterns are best-effort (credentials are unreadable to model commands anyway).
 
+### Findings from CodeRabbit on this PR (all addressed, each with a test)
+
+- A **duplicate request id** that lost a race could overwrite the first request's terminal journal; the locked duplicate check now refuses before anything is written.
+- The **synthetic authorization's expiry** now bounds the task deadline, so it is rechecked before launch and while running.
+- **Isolation is judged before publication**; the candidate ref is created in one atomic `update-ref` transaction that also verifies the branch is still at the authorized head, and a post-publication breach removes only the ref this run installed.
+- **Protected-source evidence includes the executable bit**; evidence that cannot be collected reports the boundary as unverified (fail closed) instead of discarding the termination verdict.
+- A descendant that keeps the **stdio pipes** open can no longer stall supervision: the leader's exit is observed separately and the drain is bounded, so the survivor scan always runs.
+- **Journal key** publication is atomic and exclusive (complete temp file, then hard link), and no new key is ever minted beneath existing authenticated records.
+- **Recovery** retains the lock marker before writing a terminal record, takes a recovery-wide exclusive lock, removes only the lock instance it proved stale, and reports persistence failures as a structured result.
+- Parent-path predicate: a child named `..pin` is no longer mistaken for a parent segment (worker and smoke harness). The smoke harness no longer deletes recovery state after an uncertain result.
+- Tests: rejected side of the path cap, strict real-`SIGKILL` assertion gated on the agent actually reaching `hang`, decoys instead of the operator's real home, a scan-failure case with a matching journal, and a BOM-trust test with a valid assignment.
+
 ### In-process tool containment
 
 Driven by the real pinned `codex` binary, the exact reviewed argv and **a scripted loopback endpoint** (no provider, no model, no credential, no usage; a decoy `auth.json` and a placeholder API key). The script asks the agent's own tools to attack. This is credential-free containment evidence and **not** the real-agent acceptance smoke: it says nothing about how a real model behaves.

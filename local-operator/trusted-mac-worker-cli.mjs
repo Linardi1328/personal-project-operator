@@ -52,8 +52,14 @@ export async function main(argv, env = process.env) {
   // Recovery takes no flags: there is no operator assertion that can stand in
   // for evidence that no task process survives.
   if (command === "recover" && argv.length === 1) {
-    const result = await recoverTrustedMacWorker(trust)
-    return { result, exitCode: exitCodeFor(result) }
+    try {
+      const result = await recoverTrustedMacWorker(trust)
+      return { result, exitCode: exitCodeFor(result) }
+    } catch {
+      // Never let a failure escape without the promised single structured result; the lock and
+      // journals stay in place for another recovery attempt.
+      return { result: { ...disabledResult("RECOVERY_FAILED"), outcome: "uncertain" }, exitCode: 4 }
+    }
   }
   if (command === "run" && argv.length === 2 && isAbsolute(assignmentPath ?? "")) {
     let assignment
@@ -66,8 +72,12 @@ export async function main(argv, env = process.env) {
     const onSignal = () => controller.abort()
     process.once("SIGINT", onSignal)
     process.once("SIGTERM", onSignal)
-    const result = await runTrustedMacWorkerOnce(assignment, trust, { signal: controller.signal })
-    return { result, exitCode: exitCodeFor(result) }
+    try {
+      const result = await runTrustedMacWorkerOnce(assignment, trust, { signal: controller.signal })
+      return { result, exitCode: exitCodeFor(result) }
+    } catch {
+      return { result: { ...disabledResult("WORKER_INTERNAL_ERROR"), outcome: "uncertain" }, exitCode: 4 }
+    }
   }
   return { result: disabledResult("USAGE"), exitCode: 2 }
 }

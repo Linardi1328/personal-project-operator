@@ -12,6 +12,7 @@ import {
   chmod,
   constants as fsConstants,
   copyFile,
+  link,
   lstat,
   mkdir,
   open,
@@ -67,6 +68,7 @@ const MAX_INSTRUCTION_CHARS = 2000
 const MAX_CHANGED_PATHS = 8
 const TERM_GRACE_MS = 1500
 const POLL_INTERVAL_MS = 100
+const STDIO_DRAIN_MS = 1000
 const DEFAULT_LIMITS = Object.freeze({
   commandTimeoutMs: 5 * 60 * 1000,
   maxOutputBytes: 256 * 1024,
@@ -158,7 +160,8 @@ export function workerStableStringify(value) {
 
 function insidePath(root, candidate) {
   const rel = relative(root, candidate)
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))
+  // A filename that merely begins with ".." (for example "..pin") is a child, not a parent segment.
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))
 }
 
 function validIsoTime(value) {
@@ -822,30 +825,48 @@ async function assertStateTreeOwned(trust) {
 
 async function loadJournalKey(trust, { create }) {
   const keyPath = join(trust.stateDir, JOURNAL_KEY_FILE)
-  let info = await assertPrivateOwned(keyPath, "file")
-  if (!info) {
+  let info = await assertPrivateOwned(keyPath, "file").catch((error) => (error?.code === "STATE_UNSAFE" ? undefined : Promise.reject(error)))
+  if (info === null) {
     if (!create) return null
+    // Never mint a new key underneath records that an earlier key authenticated.
+    const journalNames = await readdir(join(trust.stateDir, "journal")).catch(() => [])
+    if (journalNames.some((name) => name.endsWith(".json")) || existsSync(lockFilePath(trust))) {
+      deny("JOURNAL_INTEGRITY_FAILED", "Journal key is missing while authenticated records exist.")
+    }
+    // Complete the key in a same-directory temporary file, then publish it atomically
+    // and exclusively: no reader can ever see a partial key and no winner is replaced.
+    const temporary = `${keyPath}.${randomBytes(6).toString("hex")}.tmp`
+    const handle = await open(temporary, "wx", 0o600)
     try {
-      const handle = await open(keyPath, "wx", 0o600)
-      try {
-        await handle.writeFile(randomBytes(32).toString("hex"), "utf8")
-        await handle.sync()
-      } finally {
-        await handle.close()
-      }
+      await handle.writeFile(randomBytes(32).toString("hex"), "utf8")
+      await handle.sync()
+    } finally {
+      await handle.close()
+    }
+    try {
+      await link(temporary, keyPath)
     } catch (error) {
-      // A concurrent worker created it first; fall through and read the winner's key.
       if (error?.code !== "EEXIST") deny("STATE_UNSAFE", "The journal key cannot be created.")
+    } finally {
+      await unlink(temporary).catch(() => {})
     }
   }
-  // The creator may still be writing: wait briefly for the complete key, never accept a partial one.
+  // While the publishing hard link is being retired the key briefly has two links; a
+  // persistent second link is a real hazard and is refused after a short wait.
+  let lastError = null
   for (let attempt = 0; attempt < 80; attempt += 1) {
-    info = await assertPrivateOwned(keyPath, "file")
-    const text = info ? await readFile(keyPath, "utf8").catch(() => "") : ""
-    if (/^[a-f0-9]{64}$/u.test(text)) return Buffer.from(text, "hex")
-    if (text.length > 0) break // present but malformed: not a race
-    await sleep(25)
+    try {
+      info = await assertPrivateOwned(keyPath, "file")
+      const text = info ? await readFile(keyPath, "utf8") : ""
+      if (/^[a-f0-9]{64}$/u.test(text)) return Buffer.from(text, "hex")
+      break
+    } catch (error) {
+      lastError = error
+      if (error?.code !== "STATE_UNSAFE") throw error
+      await sleep(25)
+    }
   }
+  if (lastError) throw lastError
   deny("JOURNAL_INTEGRITY_FAILED", "Journal key is missing or malformed.")
 }
 
@@ -1255,6 +1276,7 @@ export async function runTrustedMacWorkerOnce(assignment, trustInput, deps = {})
     if (prior?.replay) {
       return Object.freeze({ ...prior.replay, replayed: true })
     }
+    await fault("admission_passed") // test seam: lets a test interleave callers between admission and the lock
   } catch (error) {
     if (error instanceof SimulatedWorkerCrash) throw error
     return deniedResult(error, base)
@@ -1303,17 +1325,26 @@ export async function runTrustedMacWorkerOnce(assignment, trustInput, deps = {})
     await fault(phase)
   }
 
+  // Re-check duplicates under the lock so concurrent callers cannot both pass. A refusal here must
+  // happen BEFORE anything is written: this request's journal path may belong to the earlier request.
+  let dupe
+  try {
+    dupe = await findPriorJournal(trust, validated)
+  } catch (error) {
+    if (error instanceof SimulatedWorkerCrash) throw error
+    await releaseLock(lockPath)
+    return deniedResult(error, base)
+  }
+  if (dupe) {
+    await releaseLock(lockPath)
+    return dupe.replay ? Object.freeze({ ...dupe.replay, replayed: true }) : deniedResult(
+      new TrustedMacWorkerError("DUPLICATE_ASSIGNMENT"), base
+    )
+  }
+
   let outcome
   const survivors = { doubt: false }
   try {
-    // Re-check duplicates under the lock so concurrent callers cannot both pass.
-    const dupe = await findPriorJournal(trust, validated)
-    if (dupe) {
-      await releaseLock(lockPath)
-      return dupe.replay ? Object.freeze({ ...dupe.replay, replayed: true }) : deniedResult(
-        new TrustedMacWorkerError("DUPLICATE_ASSIGNMENT"), base
-      )
-    }
     await mkdir(join(trust.stateDir, "journal"), { recursive: true, mode: 0o700 })
     await mkdir(join(trust.stateDir, "runs"), { recursive: true, mode: 0o700 })
     await advance("admitted")
@@ -1444,6 +1475,7 @@ async function executeTask(context) {
     request.maxDurationMs,
     authorization.maxDurationMs,
     Date.parse(request.expiresAt) - startedAtMs,
+    Date.parse(authorization.expiresAt) - startedAtMs, // the synthetic authorization also bounds a running task
     trust.limits.commandTimeoutMs
   )
   if (deadlineMs < 1000) {
@@ -1532,7 +1564,20 @@ async function executeTask(context) {
 
   // Canary and protected-source evidence is computed whatever the outcome.
   const isolationFor = async () => {
-    const protectedAfter = await protectedSnapshot(trust, git, repoPath)
+    let protectedAfter
+    try {
+      protectedAfter = await protectedSnapshot(trust, git, repoPath)
+    } catch {
+      // Evidence that cannot be collected is not evidence of isolation: report the boundary as
+      // unverified so it can never be mistaken for clean, and the termination verdict survives.
+      return {
+        sourceRepositoryUnchanged: false,
+        sourceFileCount: protectedBefore.fileCount,
+        canariesUnchanged: false,
+        canaryCount: trust.canaryPaths.length,
+        verification: "unavailable"
+      }
+    }
     return {
       sourceRepositoryUnchanged: protectedAfter.digest === protectedBefore.digest,
       sourceFileCount: protectedBefore.fileCount,
@@ -1652,14 +1697,25 @@ async function executeTask(context) {
   if (!shaPattern.test(candidateSha) || parent !== request.headSha || !verified || commitCount !== "1" || stray !== "") {
     return { ...common, outcome: "uncertain", code: "CANDIDATE_VERIFICATION_FAILED", isolation: await isolationFor() }
   }
-  const tipAfter = (await git(repoPath, ["rev-parse", "--verify", "--quiet", `refs/heads/${request.branch}^{commit}`], { allowFailure: true }))?.trim()
-  if (tipAfter !== request.headSha) {
-    return { ...common, outcome: "failed", code: "BRANCH_CHANGED_DURING_EXECUTION", isolation: await isolationFor() }
+  // Isolation is judged BEFORE anything is published, so a breach never leaves a candidate ref behind.
+  const beforePublish = await isolationFor()
+  if (!beforePublish.canariesUnchanged || !beforePublish.sourceRepositoryUnchanged) {
+    return { ...common, outcome: "uncertain", code: "ISOLATION_VIOLATION", isolation: beforePublish }
   }
   const ref = `refs/ppo-worker/candidates/${request.requestId}`
-  await git(repoPath, ["update-ref", ref, candidateSha, "0000000000000000000000000000000000000000"])
+  // One atomic transaction: the branch must still be at the authorized head at the instant the
+  // candidate ref is created, and the ref must not already exist.
+  const published = await git(repoPath, ["update-ref", "--stdin"], {
+    allowFailure: true,
+    input: `verify refs/heads/${request.branch} ${request.headSha}\ncreate ${ref} ${candidateSha}\n`
+  })
+  if (published === null) {
+    return { ...common, outcome: "failed", code: "BRANCH_CHANGED_DURING_EXECUTION", isolation: await isolationFor() }
+  }
   const isolation = await isolationFor()
   if (!isolation.canariesUnchanged || !isolation.sourceRepositoryUnchanged) {
+    // Withdraw only the ref this run installed.
+    await git(repoPath, ["update-ref", "-d", ref, candidateSha], { allowFailure: true })
     return { ...common, outcome: "uncertain", code: "ISOLATION_VIOLATION", isolation }
   }
   return {
@@ -1713,7 +1769,7 @@ function verifyCandidateDiff(raw, fileChanges, expectedBlobs) {
 
 async function protectedSnapshot(trust, git, repoPath) {
   const tree = await walkTree(repoPath, trust.limits, { skipTopLevel: [".git"] })
-  const files = [...tree].map(([path, entry]) => `${path}:${entry.type}:${entry.sha256 ?? ""}`)
+  const files = [...tree].map(([path, entry]) => `${path}:${entry.type}:${entry.executable ? "x" : "-"}:${entry.sha256 ?? ""}`)
   const refs = (await git(repoPath, ["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags", "refs/remotes", "refs/notes", "refs/stash"], { allowFailure: true })) ?? ""
   const head = (await git(repoPath, ["rev-parse", "HEAD"], { allowFailure: true })) ?? ""
   const canaries = []
@@ -1855,7 +1911,17 @@ async function superviseAgentCore(context, holder) {
   child.stdin.on("error", () => {})
   child.stdin.end(prompt)
 
+  // `close` waits for every holder of the stdio pipes, including a descendant that left the
+  // process group. Observe the leader's `exit` separately and bound the drain, so survivor
+  // checks always run and a surviving pipe holder cannot stall the task forever.
   const exited = new Promise((resolve) => {
+    child.on("exit", (code, signal) => {
+      setTimeout(() => {
+        child.stdout.destroy()
+        child.stderr.destroy()
+        resolve({ code, signal })
+      }, STDIO_DRAIN_MS)
+    })
     child.on("close", (code, signal) => resolve({ code, signal }))
     child.on("error", () => resolve({ code: null, signal: null }))
   })
@@ -1948,7 +2014,7 @@ function emptyEvidence() {
  * process group must then be verifiably gone; finally no process may hold the
  * task's private run directory and that scan must itself have succeeded.
  */
-async function proveNoSurvivors(trust, entry) {
+async function proveNoSurvivors(trust, entry, scanHolders = killRunDirectoryHolders) {
   const spawnPossible = ["agent_launching", "agent_running", "agent_exited", "verifying", TERMINAL_PHASE].includes(entry.phase)
   let termination = "no_process_recorded"
   if (!entry.process) {
@@ -1977,7 +2043,7 @@ async function proveNoSurvivors(trust, entry) {
   }
   const runDir = join(trust.stateDir, "runs", entry.requestId)
   if (existsSync(runDir)) {
-    const holders = await killRunDirectoryHolders(runDir)
+    const holders = await scanHolders(runDir)
     if (holders.unverified) return { clear: false, termination: `${termination}_run_directory_scan_unverified` }
   }
   return { clear: true, termination }
@@ -1989,13 +2055,64 @@ async function proveNoSurvivors(trust, entry) {
  * survivors are positively ruled out; a recorded isolation violation is never
  * cleared by the tool and needs the owner to inspect and remove the lock file.
  */
-export async function recoverTrustedMacWorker(trustInput) {
+export async function recoverTrustedMacWorker(trustInput, deps = {}) {
   let trust
   try {
     trust = ensureTrust(trustInput)
   } catch (error) {
     return deniedResult(error)
   }
+  if (!existsSync(trust.stateDir)) return buildResult({}, { outcome: "denied", code: "NOTHING_TO_RECOVER" })
+  // Recovery-wide exclusive lock: two recoveries must never interleave, or one could unlink a
+  // replacement worker's lock after the other released the stale one.
+  let recoveryLock
+  try {
+    recoveryLock = await acquireRecoveryLock(trust)
+  } catch (error) {
+    return deniedResult(error)
+  }
+  try {
+    return await recoverLocked(trust, deps)
+  } catch (error) {
+    // A failure part-way (for example a full disk) is reported, never thrown, and leaves the
+    // lock and journals in place for another attempt.
+    return deniedResult(error instanceof TrustedMacWorkerError ? error : new TrustedMacWorkerError("RECOVERY_FAILED"))
+  } finally {
+    await unlink(recoveryLock).catch(() => {})
+  }
+}
+
+async function acquireRecoveryLock(trust) {
+  const path = join(trust.stateDir, "recovery.lock")
+  const lstart = await processStartTime(process.pid)
+  const record = { pid: process.pid, startToken: lstart ? startToken(process.pid, lstart) : null, at: new Date().toISOString() }
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const handle = await open(path, "wx", 0o600)
+      try {
+        await handle.writeFile(JSON.stringify(record), "utf8")
+        await handle.sync()
+      } finally {
+        await handle.close()
+      }
+      return path
+    } catch (error) {
+      if (error?.code !== "EEXIST") deny("LOCK_FAILED")
+      let held = null
+      try { held = JSON.parse(await readFile(path, "utf8")) } catch { /* being written, or unreadable */ }
+      if (!held) deny("RECOVERY_IN_PROGRESS")
+      if (Number.isInteger(held.pid) && held.startToken) {
+        const holderStart = await processStartTime(held.pid)
+        if (holderStart && startToken(held.pid, holderStart) === held.startToken) deny("RECOVERY_IN_PROGRESS")
+      }
+      await unlink(path).catch(() => {}) // the previous recovery died; take over once
+    }
+  }
+  deny("RECOVERY_IN_PROGRESS")
+}
+
+async function recoverLocked(trust, deps) {
+  const scanHolders = deps.holderScan ?? killRunDirectoryHolders
   let journals
   let lock
   try {
@@ -2005,6 +2122,7 @@ export async function recoverTrustedMacWorker(trustInput) {
     return deniedResult(error instanceof TrustedMacWorkerError ? error : new TrustedMacWorkerError("JOURNAL_UNREADABLE"))
   }
   const lockPath = lockFilePath(trust)
+  const lockRaw = await readFile(lockPath, "utf8").catch(() => null) // the exact lock instance judged stale
   const incomplete = journals.filter((entry) => entry.phase !== TERMINAL_PHASE)
 
   // Never recover underneath a live worker.
@@ -2035,7 +2153,7 @@ export async function recoverTrustedMacWorker(trustInput) {
   }
   const recovered = []
   for (const entry of subjects) {
-    const proof = await proveNoSurvivors(trust, entry)
+    const proof = await proveNoSurvivors(trust, entry, scanHolders)
     if (!proof.clear) clear = false
     if (entry.phase === TERMINAL_PHASE) continue // already terminal; only the proof matters
     const result = buildResult(
@@ -2048,13 +2166,17 @@ export async function recoverTrustedMacWorker(trustInput) {
     )
     entry.result = result
     if (!proof.clear && proof.termination === "launch_window_process_unrecorded") entry.launchWindowUnrecorded = true
+    // Retain first: if recovery stops between these writes the entry is still incomplete, so the
+    // next recovery repeats the proof instead of releasing the lock behind a terminal record.
+    if (!proof.clear) await retainLock(trust, entry.requestId, "SURVIVORS_NOT_RULED_OUT")
     entry.phase = TERMINAL_PHASE
     await writeSealedRecord(trust, journalPath(trust, entry.requestId), entry.requestId, entry)
     recovered.push(result)
   }
   if (!clear) {
     await retainLock(trust, lock?.requestId ?? subjects[0]?.requestId ?? "unknown", "SURVIVORS_NOT_RULED_OUT")
-  } else {
+  } else if (lockRaw !== null && (await readFile(lockPath, "utf8").catch(() => null)) === lockRaw) {
+    // Remove only the lock instance that was proven stale, never a replacement worker's.
     await releaseLock(lockPath)
   }
   return Object.freeze({
