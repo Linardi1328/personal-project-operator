@@ -1335,7 +1335,8 @@ export async function runTrustedMacWorkerOnce(assignment, trustInput, deps = {})
   // cancel, timeout or non-zero exit must never hide that the source repository
   // or a canary changed while the agent ran.
   outcome = enforceIsolationVerdict(outcome)
-  const retainReason = survivors.doubt ? "TERMINATION_UNVERIFIED" : (RETAIN_LOCK_CODES.has(outcome.code) ? outcome.code : null)
+  const retainReason = outcome.code === "ISOLATION_VIOLATION" ? "ISOLATION_VIOLATION"
+    : (survivors.doubt ? "TERMINATION_UNVERIFIED" : (RETAIN_LOCK_CODES.has(outcome.code) ? outcome.code : null))
   let result = buildResult(base, outcome)
   try {
     // The retained marker is written first so a crash or failure here can never
@@ -1361,8 +1362,10 @@ const RETAIN_LOCK_CODES = new Set(["TERMINATION_UNVERIFIED", "ISOLATION_VIOLATIO
 
 function enforceIsolationVerdict(outcome) {
   const isolation = outcome?.isolation
-  if (isolation && (isolation.sourceRepositoryUnchanged === false || isolation.canariesUnchanged === false) &&
-      outcome.code !== "TERMINATION_UNVERIFIED") {
+  // Independent of the termination verdict: an unverified termination must not
+  // downgrade a breach into something recovery may clear. Both stay visible
+  // (`underlyingCode`), and the retained lock records the breach.
+  if (isolation && (isolation.sourceRepositoryUnchanged === false || isolation.canariesUnchanged === false)) {
     return { ...outcome, outcome: "uncertain", underlyingCode: outcome.code, code: "ISOLATION_VIOLATION", candidate: null }
   }
   return outcome
@@ -2014,7 +2017,11 @@ export async function recoverTrustedMacWorker(trustInput) {
   if (incomplete.length === 0 && !lock) {
     return buildResult({}, { outcome: "denied", code: "NOTHING_TO_RECOVER" })
   }
-  if (lock?.retained === true && lock.reason === "ISOLATION_VIOLATION") {
+  // Defence in depth: the terminal result itself, not only the lock reason, decides.
+  const retainedResult = lock?.retained === true ? journals.find((entry) => entry.requestId === lock.requestId)?.result : null
+  const recordedViolation = retainedResult?.code === "ISOLATION_VIOLATION" || retainedResult?.underlyingCode === "ISOLATION_VIOLATION" ||
+    retainedResult?.isolation?.sourceRepositoryUnchanged === false || retainedResult?.isolation?.canariesUnchanged === false
+  if (lock?.retained === true && (lock.reason === "ISOLATION_VIOLATION" || recordedViolation)) {
     return deniedResult(new TrustedMacWorkerError("MANUAL_CHECK_REQUIRED",
       "A boundary violation was recorded. Inspect the host, then remove the lock file yourself."))
   }

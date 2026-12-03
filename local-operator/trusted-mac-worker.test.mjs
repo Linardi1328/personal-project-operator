@@ -1314,6 +1314,21 @@ describe("trusted Mac worker: a detected violation outranks any stop (reviewer d
     assert.equal(result.candidate, null)
   })
 
+  test("a violation that coincides with unverified termination is still never clearable by recovery", async () => {
+    const fixture = setup()
+    const built = fixture.assignment({ scenario: "violate-exit", authOverrides: canaryInstruction(fixture, "violate-exit") })
+    const result = await runTrustedMacWorkerOnce(built.assignment, fixture.trust)
+    assert.equal(result.code, "ISOLATION_VIOLATION")
+    // Rewrite the retained lock as if its reason had been recorded as the termination doubt alone.
+    const lock = lockOf(fixture)
+    const { mac: _old, ...body } = lock
+    resealJournal(fixture, join(fixture.stateDir, "worker.lock"), { ...body, reason: "TERMINATION_UNVERIFIED" }, "lock")
+    const recovery = await recoverTrustedMacWorker(fixture.trust)
+    assert.equal(recovery.code, "MANUAL_CHECK_REQUIRED")
+    assert.equal(recovery.outcome, "denied", "the terminal result's own isolation fields keep the lock")
+    assert.equal(lockOf(fixture).retained, true)
+  })
+
   test("an ordinary stop without a violation still reports the stop and releases the lock", async () => {
     const fixture = setup()
     const built = fixture.assignment({ scenario: "hang", maxDurationMs: 2000 })
