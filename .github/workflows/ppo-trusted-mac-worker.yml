@@ -1,0 +1,48 @@
+name: PPO trusted Mac worker (macOS)
+
+# Dedicated macOS coverage for the RIC-197 worker boundary. It uses no model,
+# no provider and no credential: the real, pinned Codex CLI is only asked to
+# apply its own permission profile (`codex sandbox -P`) and to run against a
+# scripted loopback endpoint. The standard `PPO PR validation` workflow still runs
+# the platform-neutral part of the same test files on Linux and is unchanged.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/ppo-trusted-mac-worker.yml'
+      - 'local-operator/trusted-mac-worker*.mjs'
+      - 'local-operator/software-factory-remote-contract.mjs'
+
+permissions:
+  contents: read
+
+jobs:
+  trusted-mac-worker:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the pinned Codex release outside the home directory (hash-checked, never logged in)
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/codex-npm"
+          mkdir -p "$work"
+          cd "$work"
+          npm pack @openai/codex@0.164.0-darwin-arm64 --silent
+          tar -xzf openai-codex-0.164.0-darwin-arm64.tgz
+          bin=package/vendor/aarch64-apple-darwin/bin
+          echo "d8990e3ee7acfbc26f91265b12a1a83f0fee40d0e0f8f1f40a37d4ec21f499cf  $bin/codex" | shasum -a 256 -c -
+          echo "416721e33af8822041dc650793512b3e58d43e0be4f3a5c6187eb4dfaad3148a  $bin/codex-code-mode-host" | shasum -a 256 -c -
+          codesign --verify --strict "$bin/codex"
+          codesign -dvv "$bin/codex" 2>&1 | grep -q 'TeamIdentifier=2DC432GLL2'
+          sudo install -d -m 755 /opt/ppo-codex-pin
+          sudo install -m 755 "$bin/codex" "$bin/codex-code-mode-host" /opt/ppo-codex-pin/
+          /opt/ppo-codex-pin/codex --version
+          echo "/opt/ppo-codex-pin" >> "$GITHUB_PATH"
+          echo "PPO_REAL_CODEX_PINNED_PATH=/opt/ppo-codex-pin/codex" >> "$GITHUB_ENV"
+          echo "PPO_REAL_CODEX_SCRIPTED_MODEL_PROBE=1" >> "$GITHUB_ENV"
+
+      - name: Worker integration, real macOS containment and authority guards
+        run: node --test local-operator/trusted-mac-worker.test.mjs local-operator/trusted-mac-worker-smoke.test.mjs
