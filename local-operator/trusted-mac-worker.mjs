@@ -25,7 +25,7 @@ import {
   unlink,
   writeFile
 } from "node:fs/promises"
-import { createReadStream, existsSync } from "node:fs"
+import { existsSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from "node:path"
 import { promisify } from "node:util"
@@ -561,7 +561,7 @@ async function walkTree(root, limits, { skipTopLevel = [] } = {}) {
         await visit(absolute)
       } else if (info.isFile()) {
         if (info.size > limits.maxFileBytes) {
-          entries.set(rel, { type: "file", oversized: true, size: info.size, executable: (info.mode & 0o111) !== 0 })
+          entries.set(rel, { type: "file", oversized: true, size: info.size, executable: (info.mode & 0o111) !== 0, dev: info.dev, ino: info.ino })
           continue
         }
         totalBytes += info.size
@@ -1810,14 +1810,38 @@ function verifyCandidateDiff(raw, fileChanges, expectedBlobs) {
 
 async function protectedSnapshot(trust, git, repoPath) {
   const tree = await walkTree(repoPath, trust.limits, { skipTopLevel: [".git"] })
-  const MAX_PROTECTED_STREAM_BYTES = 256 * 1024 * 1024
+  const MAX_PROTECTED_STREAM_BYTES = 256 * 1024 * 1024 // per file
+  const MAX_PROTECTED_TOTAL_BYTES = 512 * 1024 * 1024 // across all oversized files
+  const PROTECTED_MEASURE_TIMEOUT_MS = 60 * 1000
+  const measureDeadline = Date.now() + PROTECTED_MEASURE_TIMEOUT_MS
+  let measuredBytes = 0
   const contentOf = async (path, entry) => {
     if (!entry.oversized) return entry.sha256 ?? ""
-    // A file above the per-file cap is still protected source: measure it by streaming, or fail closed.
+    // A file above the per-file cap is still protected source: measure it, or fail closed. It is opened
+    // without following links or blocking (a swapped-in FIFO or device cannot stall or redirect the read),
+    // and the open handle must be the very regular file the walk recorded, within the byte and time budgets.
     if (entry.size > MAX_PROTECTED_STREAM_BYTES) deny("TREE_TOO_LARGE", "A protected source file is too large to measure.")
-    const hash = createHash("sha256")
-    for await (const chunk of createReadStream(join(repoPath, path))) hash.update(chunk)
-    return `big:${hash.digest("hex")}`
+    let handle
+    try {
+      handle = await open(join(repoPath, path), fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK)
+      const info = await handle.stat()
+      if (!info.isFile() || info.dev !== entry.dev || info.ino !== entry.ino || info.size > MAX_PROTECTED_STREAM_BYTES) {
+        deny("PROTECTED_FILE_CHANGED", "A protected source file changed while it was being measured.")
+      }
+      measuredBytes += info.size
+      if (measuredBytes > MAX_PROTECTED_TOTAL_BYTES) deny("TREE_TOO_LARGE", "Protected oversized files exceed the measurement budget.")
+      const hash = createHash("sha256")
+      for await (const chunk of handle.createReadStream({ autoClose: false })) {
+        if (Date.now() > measureDeadline) deny("PROTECTED_MEASURE_TIMEOUT", "Measuring protected source exceeded its time budget.")
+        hash.update(chunk)
+      }
+      return `big:${hash.digest("hex")}`
+    } catch (error) {
+      if (error instanceof TrustedMacWorkerError) throw error
+      deny("PROTECTED_FILE_CHANGED", "A protected source file could not be measured safely.")
+    } finally {
+      await handle?.close().catch(() => {})
+    }
   }
   const files = []
   for (const [path, entry] of tree) {

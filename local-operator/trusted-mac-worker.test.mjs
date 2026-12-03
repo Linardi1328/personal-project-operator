@@ -2056,6 +2056,27 @@ describe("trusted Mac worker: second-round review findings", { skip: onMac ? fal
     assert.equal(git(fixture.repo, "for-each-ref", "refs/ppo-worker"), "")
   })
 
+  test("an oversized protected path swapped for a symlink or FIFO cannot redirect or stall the measurement", async () => {
+    const fixture = setup()
+    fixture.trust.limits = { maxFileBytes: 4096 }
+    writeFileSync(join(fixture.repo, "big.bin"), Buffer.alloc(20000, 1))
+    const built = fixture.assignment({ scenario: "held-edit" })
+    const started = Date.now()
+    const result = await runTrustedMacWorkerOnce(built.assignment, fixture.trust, {
+      fault: (phase) => {
+        if (phase === "agent_started") {
+          rmSync(join(fixture.repo, "big.bin"))
+          symlinkSync("/etc/hosts", join(fixture.repo, "big.bin"))
+          releaseHeldAgent(fixture)
+        }
+      }
+    })
+    assert.equal(result.code, "ISOLATION_VIOLATION", JSON.stringify(result))
+    assert.equal(result.isolation.sourceRepositoryUnchanged, false)
+    assert.ok(Date.now() - started < 30000)
+    assert.equal(git(fixture.repo, "for-each-ref", "refs/ppo-worker"), "")
+  })
+
   test("a refused candidate publication is named for what is established, not blamed on the branch", async () => {
     const fixture = setup()
     const built = fixture.assignment()
