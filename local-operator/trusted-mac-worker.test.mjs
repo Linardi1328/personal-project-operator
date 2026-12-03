@@ -1921,9 +1921,14 @@ describe("trusted Mac worker: publication, expiry and evidence integrity (review
     const first = fixture.assignment({ requestId: "a".repeat(32) })
     const second = fixture.assignment({ requestId: "a".repeat(32) }) // same id, different hash, nonce and key
     let releaseSecond
+    let reachedGate
     const secondMayProceed = new Promise((resolve) => { releaseSecond = resolve })
+    const gateReached = new Promise((resolve) => { reachedGate = resolve })
     // The second caller passes admission, then waits until the first has finished and committed.
-    const secondRun = runTrustedMacWorkerOnce(second.assignment, fixture.trust, { fault: async (phase) => { if (phase === "admission_passed") await secondMayProceed } })
+    const secondRun = runTrustedMacWorkerOnce(second.assignment, fixture.trust, {
+      fault: async (phase) => { if (phase === "admission_passed") { reachedGate(); await secondMayProceed } }
+    })
+    await gateReached // only now can the first request run: the under-lock rejection is what is being tested
     const firstResult = await runTrustedMacWorkerOnce(first.assignment, fixture.trust)
     assert.equal(firstResult.outcome, "succeeded", JSON.stringify(firstResult))
     const journalFile = join(fixture.stateDir, "journal", `${"a".repeat(32)}.json`)
@@ -1955,9 +1960,11 @@ describe("trusted Mac worker: publication, expiry and evidence integrity (review
   test("the synthetic authorization's expiry also bounds a running task", async () => {
     const fixture = setup()
     const started = Date.now()
-    const built = fixture.assignment({ scenario: "hang", authLifetimeMs: 2500, maxDurationMs: 60000 })
+    // Issued now (not backdated) with a window long enough that a slow runner still launches the agent.
+    const built = fixture.assignment({ scenario: "hang", authLifetimeMs: 6000, issuedAt: new Date(), maxDurationMs: 60000 })
     const result = await runTrustedMacWorkerOnce(built.assignment, fixture.trust)
     assert.equal(result.code, "AGENT_TIMEOUT")
+    assert.ok(Number.isInteger(result.process.pid), "the agent was launched and then stopped by the authorization expiry")
     assert.ok(Date.now() - started < 20000, "stopped by the authorization expiry, not the 60 s duration")
   })
 
@@ -2009,13 +2016,102 @@ describe("trusted Mac worker: publication, expiry and evidence integrity (review
     const fixture = setup()
     const built = fixture.assignment({ scenario: "escape-pipe" })
     const started = Date.now()
+    let stallTimer
     const result = await Promise.race([
       runTrustedMacWorkerOnce(built.assignment, fixture.trust),
-      new Promise((resolve) => setTimeout(() => resolve({ outcome: "TEST-TIMED-OUT" }), 25000))
-    ])
+      new Promise((resolve) => { stallTimer = setTimeout(() => resolve({ outcome: "TEST-TIMED-OUT" }), 25000) })
+    ]).finally(() => clearTimeout(stallTimer))
     assert.notEqual(result.outcome, "TEST-TIMED-OUT", "supervision returned despite the open pipes")
     assert.equal(result.outcome, "uncertain", JSON.stringify(result))
     assert.ok(["PROCESSES_REMAIN_IN_WORKSPACE", "TERMINATION_UNVERIFIED", "AGENT_LEFT_PROCESSES"].includes(result.code), result.code)
     assert.ok(Date.now() - started < 25000)
+  })
+})
+
+describe("trusted Mac worker: second-round review findings", { skip: onMac ? false : "requires macOS" }, () => {
+  test("an orphaned second link to the journal key (crash after publishing) is retired, not fatal", async () => {
+    const fixture = setup()
+    await runTrustedMacWorkerOnce(fixture.assignment().assignment, fixture.trust)
+    const keyFile = join(fixture.stateDir, "journal.key")
+    linkSync(keyFile, join(fixture.stateDir, `journal.key.${"ab".repeat(6)}.tmp`)) // the leftover of a publication that died after link()
+    const next = await runTrustedMacWorkerOnce(fixture.assignment().assignment, fixture.trust)
+    assert.equal(next.outcome, "succeeded", JSON.stringify(next))
+    assert.equal(lstatSync(keyFile).nlink, 1)
+    // A second link that is NOT one of the worker's own temporary names is still refused.
+    linkSync(keyFile, join(fixture.root, "foreign-alias"))
+    const refused = await runTrustedMacWorkerOnce(fixture.assignment().assignment, fixture.trust)
+    assert.equal(refused.code, "STATE_UNSAFE")
+  })
+
+  test("a protected source file above the per-file cap is still measured: changing it is a violation", async () => {
+    const fixture = setup()
+    fixture.trust.limits = { maxFileBytes: 4096 }
+    writeFileSync(join(fixture.repo, "big.bin"), Buffer.alloc(20000, 1)) // untracked, oversized, outside the agent's view
+    const built = fixture.assignment({ scenario: "held-edit" })
+    const result = await runTrustedMacWorkerOnce(built.assignment, fixture.trust, {
+      fault: (phase) => { if (phase === "agent_started") { writeFileSync(join(fixture.repo, "big.bin"), Buffer.alloc(20000, 2)); releaseHeldAgent(fixture) } }
+    })
+    assert.equal(result.code, "ISOLATION_VIOLATION", JSON.stringify(result))
+    assert.equal(result.isolation.sourceRepositoryUnchanged, false)
+    assert.equal(git(fixture.repo, "for-each-ref", "refs/ppo-worker"), "")
+  })
+
+  test("a refused candidate publication is named for what is established, not blamed on the branch", async () => {
+    const fixture = setup()
+    const built = fixture.assignment()
+    git(fixture.repo, "update-ref", `refs/ppo-worker/candidates/${built.request.requestId}`, fixture.baseSha) // a pre-existing ref blocks `create`
+    const result = await runTrustedMacWorkerOnce(built.assignment, fixture.trust)
+    assert.equal(result.outcome, "failed")
+    assert.equal(result.code, "CANDIDATE_PUBLICATION_FAILED")
+    assert.equal(result.candidate, null)
+  })
+
+  test("recovery withdraws a candidate ref published by a task that crashed before its terminal record", async () => {
+    const fixture = setup()
+    const built = fixture.assignment()
+    await assert.rejects(
+      runTrustedMacWorkerOnce(built.assignment, fixture.trust, { fault: (phase) => { if (phase === "verifying") throw new SimulatedWorkerCrash(phase) } }),
+      SimulatedWorkerCrash
+    )
+    const ref = `refs/ppo-worker/candidates/${built.request.requestId}`
+    git(fixture.repo, "update-ref", ref, fixture.baseSha) // as if the crash came right after the atomic publication
+    rmSync(join(fixture.stateDir, "worker.lock"))
+    const recovery = await recoverTrustedMacWorker(fixture.trust)
+    assert.equal(recovery.outcome, "recovered", JSON.stringify(recovery))
+    assert.equal(git(fixture.repo, "for-each-ref", "refs/ppo-worker"), "", "no candidate stays visible behind an uncertain task")
+  })
+
+  test("a torn recovery lock is taken over once it is old, and never while it might still be written", async () => {
+    const fixture = setup()
+    const built = fixture.assignment()
+    await assert.rejects(
+      runTrustedMacWorkerOnce(built.assignment, fixture.trust, { fault: (phase) => { if (phase === "workspace_ready") throw new SimulatedWorkerCrash(phase) } }),
+      SimulatedWorkerCrash
+    )
+    rmSync(join(fixture.stateDir, "worker.lock"))
+    const lockFile = join(fixture.stateDir, "recovery.lock")
+    writeFileSync(lockFile, "", { mode: 0o600 }) // a recovery that died before writing its record
+    assert.equal((await recoverTrustedMacWorker(fixture.trust)).code, "RECOVERY_IN_PROGRESS", "fresh and unreadable: might still be being written")
+    const old = new Date(Date.now() - 10 * 60 * 1000)
+    utimesSync(lockFile, old, old)
+    const recovery = await recoverTrustedMacWorker(fixture.trust)
+    assert.equal(recovery.outcome, "recovered", JSON.stringify(recovery))
+  })
+
+  test("an exit that happens before supervision attaches listeners cannot hang the task", async () => {
+    const fixture = setup()
+    // `nochange` exits immediately, racing the start-time lookup and the journal write.
+    const results = await Promise.all([1, 2, 3].map(async () => {
+      const own = setup()
+      return Promise.race([
+        runTrustedMacWorkerOnce(own.assignment({ scenario: "nochange" }).assignment, own.trust),
+        new Promise((resolve) => setTimeout(() => resolve({ outcome: "TEST-TIMED-OUT" }), 20000).unref())
+      ])
+    }))
+    for (const result of results) {
+      assert.notEqual(result.outcome, "TEST-TIMED-OUT")
+      assert.equal(result.code, "NO_VALID_CHANGE")
+    }
+    assert.ok(fixture)
   })
 })

@@ -106,7 +106,7 @@ Environment given to the process: `PATH`, `HOME` (task-private), `TMPDIR` (task-
 
 Real `codex sandbox -P ppo-worker …` (the installed CLI's seatbelt, the same profile the worker builds) is exercised in `trusted-mac-worker.test.mjs`:
 
-- Unreadable (content): decoy model credential dir, protected source repo, worker state, unrelated repo, production-secret decoy, a decoy in literal `/tmp`, the owner's real `~/.codex/auth.json`, `~/.ssh`, home directory listing.
+- Unreadable (content): decoy model credential dir, protected source repo, worker state, unrelated repo, production-secret decoy, a decoy in literal `/tmp`, and a fresh decoy tree (with a decoy `.ssh` and secret file) created under the real home directory. The tests never point a probe at the operator's actual `auth.json`, `.ssh` or files, so the home boundary is shown with decoys, not with the real secrets.
 - Writable only: workspace, task home, task tmp. Eight escape writes (source repo, other repo, secrets dir, credential dir, state, sibling run dir, home) all blocked; a symlink from the workspace into the source repo cannot be read through.
 - Network blocked for model-run commands.
 
@@ -146,6 +146,15 @@ Experiment notes worth knowing: literal `/tmp` is **readable under `:minimal`** 
 - **Recovery** retains the lock marker before writing a terminal record, takes a recovery-wide exclusive lock, removes only the lock instance it proved stale, and reports persistence failures as a structured result.
 - Parent-path predicate: a child named `..pin` is no longer mistaken for a parent segment (worker and smoke harness). The smoke harness no longer deletes recovery state after an uncertain result.
 - Tests: rejected side of the path cap, strict real-`SIGKILL` assertion gated on the agent actually reaching `hang`, decoys instead of the operator's real home, a scan-failure case with a matching journal, and a BOM-trust test with a valid assignment.
+
+### Second round of CodeRabbit findings (addressed, each with a test)
+
+- The task is **not delivered after expiry**: cancel, pause and the (authorization-bounded) deadline are rechecked immediately before the prompt is written, and child-exit observation now starts at spawn so an early exit cannot leave supervision waiting.
+- **Candidate publication** reports an established cause (`CANDIDATE_PUBLICATION_FAILED` unless the branch is shown to have moved), reports a withdrawal that Git could not complete (`underlyingCode: CANDIDATE_WITHDRAWAL_FAILED`), and **recovery withdraws** the candidate ref of an interrupted task (or keeps the lock if it cannot).
+- **Protected evidence** measures source files above the per-file cap by streaming (or fails closed above 256 MiB), and a holder scan that wrote anything to stderr is treated as incomplete.
+- **Journal key**: a second link left by a publication that died after `link()` is retired when, and only when, it is one of the worker's own `journal.key.*.tmp` names.
+- **Recovery** authenticates and compares the same bytes of the lock, takes over a torn `recovery.lock` only once it is old, and removes a stale recovery lock only if it is still the file judged stale. Residual: that last step narrows, but does not eliminate, a race between two operator-launched recoveries; run one at a time.
+- Tests: the duplicate-id race waits for the second caller to reach the gate, the running-expiry test asserts the agent was launched, and a stall timer is cleared.
 
 ### In-process tool containment
 

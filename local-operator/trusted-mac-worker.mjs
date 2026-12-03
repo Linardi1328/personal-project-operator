@@ -25,7 +25,7 @@ import {
   unlink,
   writeFile
 } from "node:fs/promises"
-import { existsSync } from "node:fs"
+import { createReadStream, existsSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, isAbsolute, join, relative, resolve as resolvePath, sep } from "node:path"
 import { promisify } from "node:util"
@@ -69,6 +69,7 @@ const MAX_CHANGED_PATHS = 8
 const TERM_GRACE_MS = 1500
 const POLL_INTERVAL_MS = 100
 const STDIO_DRAIN_MS = 1000
+const RECOVERY_LOCK_STALE_MS = 30 * 1000
 const DEFAULT_LIMITS = Object.freeze({
   commandTimeoutMs: 5 * 60 * 1000,
   maxOutputBytes: 256 * 1024,
@@ -560,7 +561,7 @@ async function walkTree(root, limits, { skipTopLevel = [] } = {}) {
         await visit(absolute)
       } else if (info.isFile()) {
         if (info.size > limits.maxFileBytes) {
-          entries.set(rel, { type: "file", oversized: true, size: info.size })
+          entries.set(rel, { type: "file", oversized: true, size: info.size, executable: (info.mode & 0o111) !== 0 })
           continue
         }
         totalBytes += info.size
@@ -727,14 +728,14 @@ async function killRunDirectoryHolders(runDir) {
   }
   const list = async () => {
     try {
-      const { stdout } = await execFileAsync(lsof, ["-nP", "-F", "p", "+D", runDir], {
+      const { stdout, stderr } = await execFileAsync(lsof, ["-nP", "-F", "p", "+D", runDir], {
         env: { PATH: "/usr/bin:/bin:/usr/sbin", LC_ALL: "C" }, timeout: 20000, encoding: "utf8"
       })
-      return stdout
+      // Anything on stderr (for example a directory it could not traverse) means part of the tree was not inspected.
+      return String(stderr ?? "").trim() ? null : stdout
     } catch (error) {
-      // lsof exits 1 when nothing matches; anything else is an unusable scan.
-      if (error?.code === 1 && !String(error.stdout ?? "").trim()) return ""
-      if (error?.code === 1) return String(error.stdout)
+      // Exit 1 means "no match" only when lsof also reported no problem; a warning with no PID is an incomplete scan.
+      if (error?.code === 1 && !String(error.stderr ?? "").trim()) return String(error.stdout ?? "")
       return null
     }
   }
@@ -866,8 +867,30 @@ async function loadJournalKey(trust, { create }) {
       await sleep(25)
     }
   }
-  if (lastError) throw lastError
+  if (lastError) {
+    // A worker that died between linking the key and removing its temporary name leaves a second
+    // link that only this directory's own `journal.key.*.tmp` names can explain. Retire exactly those.
+    if (lastError.code === "STATE_UNSAFE" && (await retireOrphanedKeyLinks(trust, keyPath))) return loadJournalKey(trust, { create: false })
+    throw lastError
+  }
   deny("JOURNAL_INTEGRITY_FAILED", "Journal key is missing or malformed.")
+}
+
+async function retireOrphanedKeyLinks(trust, keyPath) {
+  const keyInfo = await lstat(keyPath).catch(() => null)
+  const uid = typeof process.getuid === "function" ? process.getuid() : null
+  if (!keyInfo || !keyInfo.isFile() || keyInfo.nlink !== 2 || (keyInfo.mode & 0o077) !== 0 || (uid !== null && keyInfo.uid !== uid)) return false
+  let retired = false
+  for (const name of await readdir(trust.stateDir)) {
+    if (!/^journal\.key\.[a-f0-9]{12}\.tmp$/u.test(name)) continue
+    const candidate = join(trust.stateDir, name)
+    const info = await lstat(candidate).catch(() => null)
+    if (info?.isFile() && info.ino === keyInfo.ino && info.dev === keyInfo.dev) {
+      await unlink(candidate)
+      retired = true
+    }
+  }
+  return retired
 }
 
 function recordMac(key, trust, label, record) {
@@ -883,11 +906,18 @@ async function writeSealedRecord(trust, path, label, record) {
 }
 
 async function readSealedRecord(trust, path, label) {
+  return (await readSealedRecordWithRaw(trust, path, label))?.record ?? null
+}
+
+/** Authenticate and return the SAME bytes that were authenticated, so callers can later compare them. */
+async function readSealedRecordWithRaw(trust, path, label) {
   const info = await assertPrivateOwned(path, "file")
   if (!info) return null
   let parsed
+  let raw
   try {
-    parsed = JSON.parse(await readFile(path, "utf8"))
+    raw = await readFile(path, "utf8")
+    parsed = JSON.parse(raw)
   } catch {
     deny("JOURNAL_UNREADABLE", "A worker record exists but cannot be read; treating the task as uncertain.")
   }
@@ -897,7 +927,7 @@ async function readSealedRecord(trust, path, label) {
     deny("JOURNAL_INTEGRITY_FAILED", "A worker record failed authentication; refusing to act on it.")
   }
   const { mac: _verified, ...body } = parsed
-  return body
+  return { record: body, raw }
 }
 
 function validProcessRecord(record, trust, requestId) {
@@ -1310,6 +1340,7 @@ export async function runTrustedMacWorkerOnce(assignment, trustInput, deps = {})
     requestHash,
     idempotencyKey: request.idempotencyKey,
     nonce: request.nonce,
+    projectId: request.projectId,
     phase: "admitted",
     startedAt: new Date(now()).toISOString(),
     process: null,
@@ -1397,6 +1428,7 @@ function enforceIsolationVerdict(outcome) {
   // downgrade a breach into something recovery may clear. Both stay visible
   // (`underlyingCode`), and the retained lock records the breach.
   if (isolation && (isolation.sourceRepositoryUnchanged === false || isolation.canariesUnchanged === false)) {
+    if (outcome.code === "ISOLATION_VIOLATION") return { ...outcome, outcome: "uncertain", candidate: null }
     return { ...outcome, outcome: "uncertain", underlyingCode: outcome.code, code: "ISOLATION_VIOLATION", candidate: null }
   }
   return outcome
@@ -1710,13 +1742,22 @@ async function executeTask(context) {
     input: `verify refs/heads/${request.branch} ${request.headSha}\ncreate ${ref} ${candidateSha}\n`
   })
   if (published === null) {
-    return { ...common, outcome: "failed", code: "BRANCH_CHANGED_DURING_EXECUTION", isolation: await isolationFor() }
+    const tipNow = (await git(repoPath, ["rev-parse", "--verify", "--quiet", `refs/heads/${request.branch}^{commit}`], { allowFailure: true }))?.trim()
+    // Name the cause only when it is established: a refused ref creation is not evidence the branch moved.
+    return {
+      ...common, outcome: "failed",
+      code: tipNow === request.headSha ? "CANDIDATE_PUBLICATION_FAILED" : "BRANCH_CHANGED_DURING_EXECUTION",
+      isolation: await isolationFor()
+    }
   }
   const isolation = await isolationFor()
   if (!isolation.canariesUnchanged || !isolation.sourceRepositoryUnchanged) {
-    // Withdraw only the ref this run installed.
-    await git(repoPath, ["update-ref", "-d", ref, candidateSha], { allowFailure: true })
-    return { ...common, outcome: "uncertain", code: "ISOLATION_VIOLATION", isolation }
+    // Withdraw only the ref this run installed, and say so if Git could not.
+    const withdrawn = await git(repoPath, ["update-ref", "-d", ref, candidateSha], { allowFailure: true })
+    return {
+      ...common, outcome: "uncertain", code: "ISOLATION_VIOLATION", isolation,
+      ...(withdrawn === null ? { underlyingCode: "CANDIDATE_WITHDRAWAL_FAILED" } : {})
+    }
   }
   return {
     ...common,
@@ -1769,7 +1810,19 @@ function verifyCandidateDiff(raw, fileChanges, expectedBlobs) {
 
 async function protectedSnapshot(trust, git, repoPath) {
   const tree = await walkTree(repoPath, trust.limits, { skipTopLevel: [".git"] })
-  const files = [...tree].map(([path, entry]) => `${path}:${entry.type}:${entry.executable ? "x" : "-"}:${entry.sha256 ?? ""}`)
+  const MAX_PROTECTED_STREAM_BYTES = 256 * 1024 * 1024
+  const contentOf = async (path, entry) => {
+    if (!entry.oversized) return entry.sha256 ?? ""
+    // A file above the per-file cap is still protected source: measure it by streaming, or fail closed.
+    if (entry.size > MAX_PROTECTED_STREAM_BYTES) deny("TREE_TOO_LARGE", "A protected source file is too large to measure.")
+    const hash = createHash("sha256")
+    for await (const chunk of createReadStream(join(repoPath, path))) hash.update(chunk)
+    return `big:${hash.digest("hex")}`
+  }
+  const files = []
+  for (const [path, entry] of tree) {
+    files.push(`${path}:${entry.type}:${entry.executable ? "x" : "-"}:${await contentOf(path, entry)}`)
+  }
   const refs = (await git(repoPath, ["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads", "refs/tags", "refs/remotes", "refs/notes", "refs/stash"], { allowFailure: true })) ?? ""
   const head = (await git(repoPath, ["rev-parse", "HEAD"], { allowFailure: true })) ?? ""
   const canaries = []
@@ -1825,6 +1878,21 @@ async function superviseAgentCore(context, holder) {
   })
   let spawnError = null
   child.on("error", (error) => { spawnError = error })
+  // `close` waits for every holder of the stdio pipes, including a descendant that left the
+  // process group. Observe the leader's `exit` separately and bound the drain, so survivor
+  // checks always run and a surviving pipe holder cannot stall the task forever.
+  const exited = new Promise((resolve) => {
+    child.on("exit", (code, signal) => {
+      setTimeout(() => {
+        child.stdout.destroy()
+        child.stderr.destroy()
+        resolve({ code, signal })
+      }, STDIO_DRAIN_MS)
+    })
+    child.on("close", (code, signal) => resolve({ code, signal }))
+    child.on("error", () => resolve({ code: null, signal: null }))
+  })
+
   const pid = child.pid
   holder.pid = Number.isInteger(pid) ? pid : null
   if (!Number.isInteger(pid)) {
@@ -1909,22 +1977,16 @@ async function superviseAgentCore(context, holder) {
   child.stdout.on("data", onData(true))
   child.stderr.on("data", onData(false))
   child.stdin.on("error", () => {})
-  child.stdin.end(prompt)
+  // The deadline, cancel and pause are rechecked immediately before the task is delivered: spawn, the
+  // start-time lookup and the journal write all happened since the last check.
+  const lateStop = await pendingStop(trust, request.requestId, deps, now, taskDeadline)
+  if (lateStop) {
+    stop = lateStop
+    child.stdin.end()
+  } else {
+    child.stdin.end(prompt)
+  }
 
-  // `close` waits for every holder of the stdio pipes, including a descendant that left the
-  // process group. Observe the leader's `exit` separately and bound the drain, so survivor
-  // checks always run and a surviving pipe holder cannot stall the task forever.
-  const exited = new Promise((resolve) => {
-    child.on("exit", (code, signal) => {
-      setTimeout(() => {
-        child.stdout.destroy()
-        child.stderr.destroy()
-        resolve({ code, signal })
-      }, STDIO_DRAIN_MS)
-    })
-    child.on("close", (code, signal) => resolve({ code, signal }))
-    child.on("error", () => resolve({ code: null, signal: null }))
-  })
 
   await fault("agent_started")
 
@@ -2049,6 +2111,17 @@ async function proveNoSurvivors(trust, entry, scanHolders = killRunDirectoryHold
   return { clear: true, termination }
 }
 
+/** Remove the candidate ref an interrupted task may have published. True when nothing is left behind. */
+async function withdrawCandidateRef(trust, entry) {
+  const registered = trust.repositories[entry.projectId]
+  if (!registered) return entry.projectId === undefined // a record that cannot name its repository cannot be reconciled
+  const git = gitRunner(trust)
+  const ref = `refs/ppo-worker/candidates/${entry.requestId}`
+  const current = (await git(registered.repoPath, ["rev-parse", "--verify", "--quiet", ref], { allowFailure: true }))?.trim()
+  if (!current) return true
+  return (await git(registered.repoPath, ["update-ref", "-d", ref, current], { allowFailure: true })) !== null
+}
+
 /**
  * Recover from a crashed or doubtful worker. The recovered task is marked
  * uncertain forever and never re-run. The single-job lock is released only when
@@ -2098,14 +2171,20 @@ async function acquireRecoveryLock(trust) {
       return path
     } catch (error) {
       if (error?.code !== "EEXIST") deny("LOCK_FAILED")
+      const observed = await lstat(path).catch(() => null)
+      if (!observed) continue
       let held = null
       try { held = JSON.parse(await readFile(path, "utf8")) } catch { /* being written, or unreadable */ }
-      if (!held) deny("RECOVERY_IN_PROGRESS")
-      if (Number.isInteger(held.pid) && held.startToken) {
+      if (!held) {
+        // An empty or torn file is a recovery that died mid-write once it is old enough not to be a write in progress.
+        if (Date.now() - observed.mtimeMs < RECOVERY_LOCK_STALE_MS) deny("RECOVERY_IN_PROGRESS")
+      } else if (Number.isInteger(held.pid) && held.startToken) {
         const holderStart = await processStartTime(held.pid)
         if (holderStart && startToken(held.pid, holderStart) === held.startToken) deny("RECOVERY_IN_PROGRESS")
       }
-      await unlink(path).catch(() => {}) // the previous recovery died; take over once
+      // Take over only the file that was judged stale: if it was replaced meanwhile, leave the new one alone.
+      const current = await lstat(path).catch(() => null)
+      if (current && current.ino === observed.ino && current.dev === observed.dev) await unlink(path).catch(() => {})
     }
   }
   deny("RECOVERY_IN_PROGRESS")
@@ -2115,14 +2194,16 @@ async function recoverLocked(trust, deps) {
   const scanHolders = deps.holderScan ?? killRunDirectoryHolders
   let journals
   let lock
+  let lockRaw = null
   try {
     journals = await listJournals(trust)
-    lock = await readLock(trust)
+    const lockRead = await readSealedRecordWithRaw(trust, lockFilePath(trust), "lock")
+    lock = lockRead?.record ?? null
+    lockRaw = lockRead?.raw ?? null // the exact bytes that were authenticated and judged stale
   } catch (error) {
     return deniedResult(error instanceof TrustedMacWorkerError ? error : new TrustedMacWorkerError("JOURNAL_UNREADABLE"))
   }
   const lockPath = lockFilePath(trust)
-  const lockRaw = await readFile(lockPath, "utf8").catch(() => null) // the exact lock instance judged stale
   const incomplete = journals.filter((entry) => entry.phase !== TERMINAL_PHASE)
 
   // Never recover underneath a live worker.
@@ -2168,6 +2249,12 @@ async function recoverLocked(trust, deps) {
     if (!proof.clear && proof.termination === "launch_window_process_unrecorded") entry.launchWindowUnrecorded = true
     // Retain first: if recovery stops between these writes the entry is still incomplete, so the
     // next recovery repeats the proof instead of releasing the lock behind a terminal record.
+    // A crash between publishing the candidate ref and the terminal record must not leave a visible
+    // candidate behind a task that is now uncertain. Withdraw exactly this task's ref, or keep the lock.
+    if (!(await withdrawCandidateRef(trust, entry))) {
+      proof.clear = false
+      clear = false
+    }
     if (!proof.clear) await retainLock(trust, entry.requestId, "SURVIVORS_NOT_RULED_OUT")
     entry.phase = TERMINAL_PHASE
     await writeSealedRecord(trust, journalPath(trust, entry.requestId), entry.requestId, entry)
