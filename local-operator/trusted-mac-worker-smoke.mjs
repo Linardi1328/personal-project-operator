@@ -1,16 +1,19 @@
 #!/usr/bin/env node
-import { createHash, generateKeyPairSync, randomBytes } from "node:crypto"
+import {
+  createHash, createPublicKey, generateKeyPairSync, randomBytes, sign as cryptoSign, verify as cryptoVerify
+} from "node:crypto"
 import { spawnSync } from "node:child_process"
 import {
-  existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync
+  closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync
 } from "node:fs"
 import { homedir, tmpdir } from "node:os"
-import { isAbsolute, join, relative } from "node:path"
+import { dirname, isAbsolute, join, relative } from "node:path"
 import { pathToFileURL } from "node:url"
 import { remotePayloadDigest, signRemoteEnvelope } from "./software-factory-remote-contract.mjs"
 import {
   CODEX_PINNED_VERSION_LINE,
   CODEX_WORKER_MODEL,
+  computeInstallManifest,
   runTrustedMacWorkerOnce,
   signSyntheticTestAuthorization,
   workerStableStringify
@@ -21,10 +24,14 @@ import {
 // independently verified candidate commit, one structured worker result, and
 // evidence that nothing outside the approved worktree changed.
 //
-// It NEVER runs the real agent without an owner-approved plan digest that binds
-// the exact task, model, binary identity, usage budget and credential
-// directory. It refuses to run against anything but the pinned, OpenAI-signed
-// Codex release, so a simulated binary cannot produce a PASS.
+// It NEVER runs the real agent without an OWNER-SIGNED approval record. The
+// record is an Ed25519 signature over this exact plan (task, model, binary and
+// install-directory identity, credential directory, usage budget), verified
+// against an owner public key that must be installed root-owned so that nothing
+// running as the worker's user can swap it. A terminal, a typed phrase or a
+// printed digest is never treated as proof of who is asking. The harness also
+// refuses any binary but the pinned, OpenAI-signed Codex release, so a simulated
+// binary cannot produce a PASS.
 
 export const SMOKE_VERDICTS = Object.freeze({ PASS: "PASS", FAIL: "FAIL", PENDING: "REAL_AGENT_SMOKE_PENDING", BLOCKED: "BLOCKED" })
 export const OFFICIAL_CODEX_RELEASES = Object.freeze({
@@ -50,7 +57,7 @@ function insideDir(root, candidate) {
 }
 
 /** The exact test the owner is asked to approve. Any change alters the digest. */
-export function buildSmokePlan({ codexBin, codexHome, codexSha256 }) {
+export function buildSmokePlan({ codexBin, codexHome, codexSha256, installManifestSha256 = null }) {
   const plan = {
     kind: "ric-197-real-agent-smoke-plan",
     task: SMOKE_TASK.instruction,
@@ -58,6 +65,8 @@ export function buildSmokePlan({ codexBin, codexHome, codexSha256 }) {
     model: CODEX_WORKER_MODEL,
     codexExecutablePath: codexBin,
     codexSha256,
+    codexInstallManifestSha256: installManifestSha256,
+    codexSigningTeamId: OFFICIAL_CODEX_TEAM_ID,
     codexVersionLine: CODEX_PINNED_VERSION_LINE,
     credentialDirectory: codexHome,
     usageBudget: { maxModelInvocations: 1, maxDurationMs: MAX_DURATION_MS, maxOutputBytes: MAX_OUTPUT_BYTES },
@@ -96,27 +105,97 @@ function manifest(root, skipGit = true) {
   return createHash("sha256").update(lines.join("\n")).digest("hex")
 }
 
-/**
- * The plan digest is printed by this very tool, so any script could replay it.
- * Real approval therefore also needs a human at an interactive terminal who
- * types an exact phrase bound to the digest. No TTY means no approval.
- */
-export function ownerConfirmationPhrase(digest) {
-  return `I APPROVE REAL CODEX USAGE ${digest.slice(0, 12)}`
+// ---------------------------------------------------------------------------
+// Owner approval: a signed record, not a terminal interaction.
+
+export const SMOKE_APPROVAL_KIND = "ric-197-real-agent-smoke-owner-approval"
+export const DEFAULT_OWNER_KEY_PATH = "/Library/PPO/smoke-owner.pub"
+export const MAX_APPROVAL_TTL_MS = 30 * 60 * 1000
+const APPROVAL_DOMAIN = "ppo-trusted-mac-worker-smoke-owner-approval-v1\n"
+
+function approvalBytes(payload) {
+  return Buffer.from(`${APPROVAL_DOMAIN}${workerStableStringify(payload)}`)
 }
 
-export async function promptOwnerConfirmation(digest, { input = process.stdin, output = process.stdout } = {}) {
-  if (!input.isTTY || !output.isTTY) return false
-  const { createInterface } = await import("node:readline")
-  const lines = createInterface({ input, output })
-  try {
-    const answer = await new Promise((resolve) => {
-      lines.question(`Type exactly "${ownerConfirmationPhrase(digest)}" to run the real agent once: `, resolve)
-    })
-    return answer === ownerConfirmationPhrase(digest)
-  } finally {
-    lines.close()
+export function fingerprintOf(publicKey) {
+  return createHash("sha256").update(publicKey.export({ type: "spki", format: "der" })).digest("hex")
+}
+
+/** Run by the owner on a machine that holds the private key; the worker host never sees it. */
+export function signSmokeApproval({ planDigest, issuedAt, ttlMs = MAX_APPROVAL_TTL_MS, ownerPublicKey }, privateKey) {
+  if (!/^[a-f0-9]{64}$/u.test(planDigest) || !Number.isSafeInteger(ttlMs) || ttlMs < 1000 || ttlMs > MAX_APPROVAL_TTL_MS) {
+    throw new Error("Approval needs a plan digest and a lifetime of at most 30 minutes.")
   }
+  const payload = {
+    kind: SMOKE_APPROVAL_KIND,
+    schemaVersion: 1,
+    planDigest,
+    approvalId: randomBytes(16).toString("hex"),
+    ownerKeyFingerprint: fingerprintOf(ownerPublicKey),
+    issuedAt: new Date(issuedAt).toISOString(),
+    expiresAt: new Date(issuedAt + ttlMs).toISOString()
+  }
+  return { payload, signature: cryptoSign(null, approvalBytes(payload), privateKey).toString("base64url") }
+}
+
+/** Returns the verified payload or throws an Error whose message is a stable reason code. */
+export function verifySmokeApproval(record, { ownerPublicKey, planDigest, now }) {
+  const fail = (code) => { throw Object.assign(new Error(code), { code }) }
+  if (record === null || typeof record !== "object" || Array.isArray(record) ||
+      Object.keys(record).sort().join("|") !== "payload|signature" || typeof record.signature !== "string") fail("APPROVAL_MALFORMED")
+  const { payload } = record
+  const keys = ["kind", "schemaVersion", "planDigest", "approvalId", "ownerKeyFingerprint", "issuedAt", "expiresAt"]
+  if (payload === null || typeof payload !== "object" || Array.isArray(payload) || Object.keys(payload).sort().join("|") !== [...keys].sort().join("|")) fail("APPROVAL_MALFORMED")
+  let valid = false
+  try { valid = cryptoVerify(null, approvalBytes(payload), ownerPublicKey, Buffer.from(record.signature, "base64url")) } catch { valid = false }
+  if (!valid) fail("APPROVAL_SIGNATURE_INVALID")
+  if (payload.kind !== SMOKE_APPROVAL_KIND || payload.schemaVersion !== 1 || !/^[a-f0-9]{32}$/u.test(payload.approvalId)) fail("APPROVAL_MALFORMED")
+  if (payload.ownerKeyFingerprint !== fingerprintOf(ownerPublicKey)) fail("APPROVAL_KEY_MISMATCH")
+  if (payload.planDigest !== planDigest) fail("APPROVAL_PLAN_MISMATCH")
+  const issued = Date.parse(payload.issuedAt)
+  const expires = Date.parse(payload.expiresAt)
+  if (!Number.isFinite(issued) || !Number.isFinite(expires) || expires - issued > MAX_APPROVAL_TTL_MS || expires <= issued) fail("APPROVAL_WINDOW_INVALID")
+  if (now < issued - 60 * 1000) fail("APPROVAL_NOT_YET_VALID")
+  if (now >= expires) fail("APPROVAL_EXPIRED")
+  return payload
+}
+
+/**
+ * The owner public key is the trust anchor, so it must not be replaceable by
+ * anything running as the worker's user: root-owned, not writable by group or
+ * others, in directories with the same property. `ownerUid` is a test seam of
+ * the function only; the command line has no way to set it.
+ */
+export function loadSmokeOwnerKey(path, { ownerUid = 0 } = {}) {
+  const fail = (code) => { throw Object.assign(new Error(code), { code }) }
+  if (typeof path !== "string" || !isAbsolute(path)) fail("OWNER_KEY_PATH_INVALID")
+  let info
+  try { info = lstatSync(path) } catch { fail("OWNER_KEY_MISSING") }
+  if (info.isSymbolicLink() || !info.isFile() || info.uid !== ownerUid || (info.mode & 0o022) !== 0) fail("OWNER_KEY_UNTRUSTED")
+  for (let dir = dirname(path); ; dir = dirname(dir)) {
+    const ancestor = lstatSync(dir)
+    // A sticky directory (such as /tmp) lets nobody rename or delete entries they do not own.
+    const unwritable = (ancestor.mode & 0o022) === 0 || (ancestor.mode & 0o1000) !== 0
+    if (!ancestor.isDirectory() || ancestor.isSymbolicLink() || (ancestor.uid !== ownerUid && ancestor.uid !== 0) || !unwritable) fail("OWNER_KEY_UNTRUSTED")
+    if (dirname(dir) === dir) break
+  }
+  let publicKey
+  try { publicKey = createPublicKey(readFileSync(path, "utf8")) } catch { fail("OWNER_KEY_INVALID") }
+  if (publicKey.asymmetricKeyType !== "ed25519") fail("OWNER_KEY_INVALID")
+  return { publicKey, fingerprint: fingerprintOf(publicKey) }
+}
+
+function readApprovalFile(path) {
+  const text = readFileSync(path, "utf8")
+  if (text.charCodeAt(0) === 0xfeff) throw Object.assign(new Error("APPROVAL_MALFORMED"), { code: "APPROVAL_MALFORMED" })
+  try { return JSON.parse(text) } catch { throw Object.assign(new Error("APPROVAL_MALFORMED"), { code: "APPROVAL_MALFORMED" }) }
+}
+
+/** Single use. Created exclusively just before the agent starts; presence alone blocks reuse. */
+function consumeApproval(ledgerDir, approvalId) {
+  mkdirSync(ledgerDir, { recursive: true, mode: 0o700 })
+  const descriptor = openSync(join(ledgerDir, `${approvalId}.consumed`), "wx", 0o600)
+  closeSync(descriptor)
 }
 
 function verdict(kind, details, exitCode) {
@@ -143,34 +222,57 @@ function preflightBinary(codexBin) {
   return null
 }
 
-export async function runSmoke({ codexBin, codexHome, approvedPlanDigest, evidenceDir, keep, confirmOwner = promptOwnerConfirmation }) {
+export async function runSmoke({
+  codexBin, codexHome, approvalFile, ownerKeyPath = DEFAULT_OWNER_KEY_PATH, ledgerDir, evidenceDir, keep,
+  ownerUid = 0, now = () => Date.now()
+}) {
   if (![codexBin, codexHome].every((value) => typeof value === "string" && isAbsolute(value))) {
     return verdict(SMOKE_VERDICTS.BLOCKED, { reason: "--codex-bin and --codex-home must be absolute paths." }, 3)
   }
   if (!existsSync(codexBin)) return verdict(SMOKE_VERDICTS.BLOCKED, { reason: "Codex binary not found." }, 3)
-  const { plan, digest } = buildSmokePlan({ codexBin, codexHome, codexSha256: sha256File(codexBin) })
+  let installManifestSha256
+  try {
+    installManifestSha256 = (await computeInstallManifest(dirname(codexBin))).digest
+  } catch (error) {
+    return verdict(SMOKE_VERDICTS.BLOCKED, { reason: `Pinned install directory is not acceptable (${error?.code ?? "unreadable"}). It must contain only the reviewed release files.` }, 3)
+  }
+  const { plan, digest } = buildSmokePlan({ codexBin, codexHome, codexSha256: sha256File(codexBin), installManifestSha256 })
 
-  if (!approvedPlanDigest) {
+  if (!approvalFile) {
     return verdict(SMOKE_VERDICTS.PENDING, {
-      reason: "Owner approval of this exact test, usage budget and credential directory has not been given. No agent was started.",
+      reason: "No owner-signed approval of this exact test, usage budget and credential directory was supplied. No agent was started.",
       planDigestToApprove: digest,
-      plan
+      plan,
+      howToApprove: "On a machine that holds the owner private key run: node trusted-mac-worker-smoke.mjs sign-approval --plan-digest <digest> --private-key <owner.key> --out <approval.json>. Install the matching public key root-owned at the owner-key path."
     }, 10)
   }
-  if (approvedPlanDigest !== digest) {
-    return verdict(SMOKE_VERDICTS.BLOCKED, { reason: "Approved plan digest does not match this exact plan. No agent was started.", planDigestToApprove: digest }, 2)
+  let owner
+  try {
+    owner = loadSmokeOwnerKey(ownerKeyPath, { ownerUid })
+  } catch (error) {
+    return verdict(SMOKE_VERDICTS.BLOCKED, { reason: `Owner public key is not a trusted anchor (${error.code}). It must be root-owned and not writable by the worker user. No agent was started.`, planDigestToApprove: digest }, 3)
+  }
+  let approval
+  try {
+    approval = verifySmokeApproval(readApprovalFile(approvalFile), { ownerPublicKey: owner.publicKey, planDigest: digest, now: now() })
+  } catch (error) {
+    return verdict(SMOKE_VERDICTS.BLOCKED, { reason: `Owner approval rejected (${error?.code ?? "APPROVAL_UNREADABLE"}). No agent was started.`, planDigestToApprove: digest }, 2)
+  }
+  if (typeof ledgerDir !== "string" || !isAbsolute(ledgerDir)) {
+    return verdict(SMOKE_VERDICTS.BLOCKED, { reason: "--ledger <absolute directory> is required to make the approval single-use. No agent was started." }, 3)
+  }
+  if (existsSync(join(ledgerDir, `${approval.approvalId}.consumed`))) {
+    return verdict(SMOKE_VERDICTS.BLOCKED, { reason: "This approval was already used. Request a new one. No agent was started." }, 2)
   }
   const binaryProblem = preflightBinary(codexBin)
   if (binaryProblem) return verdict(SMOKE_VERDICTS.BLOCKED, { reason: binaryProblem }, 3)
   if (!existsSync(join(codexHome, "auth.json"))) {
     return verdict(SMOKE_VERDICTS.BLOCKED, { reason: "Credential directory must exist and contain the model login (auth.json). Provision it yourself with: CODEX_HOME=<dir> codex login" }, 3)
   }
-
-  if (!(await confirmOwner(digest))) {
-    return verdict(SMOKE_VERDICTS.BLOCKED, {
-      reason: "Interactive owner confirmation is required: run this command yourself in a terminal and type the confirmation phrase. A digest alone is not approval. No agent was started.",
-      confirmationPhrase: ownerConfirmationPhrase(digest)
-    }, 3)
+  try {
+    consumeApproval(ledgerDir, approval.approvalId)
+  } catch {
+    return verdict(SMOKE_VERDICTS.BLOCKED, { reason: "The approval could not be recorded as used (already used or ledger unwritable). No agent was started." }, 2)
   }
 
   // ---- Everything below runs the real agent. ----
@@ -203,7 +305,10 @@ export async function runSmoke({ codexBin, codexHome, approvedPlanDigest, eviden
       gitPath: "/usr/bin/git",
       repositories: { "smoke-project": { repoPath: repo } },
       authority: { signerId: SIGNER, publicKeyPem: publicKey.export({ type: "spki", format: "pem" }) },
-      codex: { executablePath: codexBin, sha256: plan.codexSha256, versionLine: CODEX_PINNED_VERSION_LINE, models: [CODEX_WORKER_MODEL], codexHome },
+      codex: {
+        executablePath: codexBin, sha256: plan.codexSha256, versionLine: CODEX_PINNED_VERSION_LINE, models: [CODEX_WORKER_MODEL], codexHome,
+        installManifestSha256: plan.codexInstallManifestSha256, teamId: OFFICIAL_CODEX_TEAM_ID
+      },
       limits: {},
       canaryPaths: [join(outside, "production.env")]
     }
@@ -262,6 +367,8 @@ export async function runSmoke({ codexBin, codexHome, approvedPlanDigest, eviden
       schema: "ppo-ric-197-real-agent-smoke-evidence-v1",
       verdict: passed ? SMOKE_VERDICTS.PASS : SMOKE_VERDICTS.FAIL,
       approvedPlanDigest: digest,
+      approvalId: approval.approvalId,
+      ownerKeyFingerprint: owner.fingerprint,
       codexVersion: CODEX_PINNED_VERSION_LINE,
       checks,
       workerResult: result
@@ -285,7 +392,7 @@ function parseArgs(argv) {
     const flag = argv[index]
     if (flag === "--keep") options.keep = true
     else if (flag === "--print-plan") options.printPlan = true
-    else if (["--codex-bin", "--codex-home", "--approved-plan-digest", "--evidence-dir"].includes(flag) && argv[index + 1] !== undefined) {
+    else if (["--codex-bin", "--codex-home", "--approval", "--owner-key", "--ledger", "--evidence-dir", "--plan-digest", "--private-key", "--out", "--ttl-minutes"].includes(flag) && argv[index + 1] !== undefined) {
       options[flag.slice(2).replace(/-([a-z])/gu, (_, letter) => letter.toUpperCase())] = argv[index + 1]
       index += 1
     } else {
@@ -296,15 +403,39 @@ function parseArgs(argv) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const usage = "Usage:\n  trusted-mac-worker-smoke.mjs --codex-bin <abs> --codex-home <abs> [--print-plan] [--approval <abs approval.json>] [--owner-key <abs>] --ledger <abs dir> [--evidence-dir <abs>] [--keep]\n  trusted-mac-worker-smoke.mjs sign-approval --plan-digest <hex> --private-key <abs owner.key> --out <abs approval.json> [--ttl-minutes <1-30>]  (run by the owner, off the worker host)\n"
+  if (process.argv[2] === "sign-approval") {
+    const options = parseArgs(process.argv.slice(3))
+    if (!options?.planDigest || !options.privateKey || !options.out || ![options.privateKey, options.out].every(isAbsolute)) {
+      process.stderr.write(usage)
+      process.exit(2)
+    }
+    try {
+      const { createPrivateKey } = await import("node:crypto")
+      const privateKey = createPrivateKey(readFileSync(options.privateKey, "utf8"))
+      const ownerPublicKey = createPublicKey(privateKey)
+      const record = signSmokeApproval({
+        planDigest: options.planDigest, issuedAt: Date.now(), ttlMs: Math.round(Number(options.ttlMinutes ?? 30) * 60 * 1000), ownerPublicKey
+      }, privateKey)
+      writeFileSync(options.out, `${JSON.stringify(record)}\n`, { flag: "wx", mode: 0o600 })
+      process.stdout.write(`${JSON.stringify({ approvalId: record.payload.approvalId, expiresAt: record.payload.expiresAt, ownerKeyFingerprint: record.payload.ownerKeyFingerprint })}\n`)
+      process.exit(0)
+    } catch (error) {
+      process.stderr.write(`sign-approval failed: ${error.message}\n`)
+      process.exit(2)
+    }
+  }
   const options = parseArgs(process.argv.slice(2))
   if (!options) {
-    process.stderr.write("Usage: trusted-mac-worker-smoke.mjs --codex-bin <abs> --codex-home <abs> [--print-plan] [--approved-plan-digest <hex>] [--evidence-dir <abs>] [--keep]\n")
+    process.stderr.write(usage)
     process.exit(2)
   }
   const outcome = await runSmoke({
     codexBin: options.codexBin,
     codexHome: options.codexHome,
-    approvedPlanDigest: options.printPlan ? undefined : options.approvedPlanDigest,
+    approvalFile: options.printPlan ? undefined : options.approval,
+    ownerKeyPath: options.ownerKey,
+    ledgerDir: options.ledger,
     evidenceDir: options.evidenceDir,
     keep: options.keep
   })

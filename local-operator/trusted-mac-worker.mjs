@@ -1,7 +1,9 @@
 import {
   createHash,
+  createHmac,
   createPublicKey,
   randomBytes,
+  timingSafeEqual,
   sign as cryptoSign,
   verify as cryptoVerify
 } from "node:crypto"
@@ -286,7 +288,9 @@ export function normalizeWorkerTrust(raw) {
     "schema", "mode", "enabled", "stateDir", "gitPath", "repositories", "authority", "codex", "limits", "canaryPaths"
   ], "TRUST_FIELDS_INVALID")
   exactKeys(raw.authority, ["signerId", "publicKeyPem"], "TRUST_FIELDS_INVALID")
-  exactKeys(raw.codex, ["executablePath", "sha256", "versionLine", "models", "codexHome"], "TRUST_FIELDS_INVALID")
+  exactKeys(raw.codex, [
+    "executablePath", "sha256", "versionLine", "models", "codexHome", "installManifestSha256", "teamId"
+  ], "TRUST_FIELDS_INVALID")
   if (!labelPattern.test(raw.authority.signerId) || typeof raw.authority.publicKeyPem !== "string") {
     deny("TRUST_FIELDS_INVALID")
   }
@@ -298,6 +302,10 @@ export function normalizeWorkerTrust(raw) {
   }
   if (publicKey.asymmetricKeyType !== "ed25519") {
     deny("TRUST_FIELDS_INVALID")
+  }
+  if (!digestPattern.test(raw.codex.installManifestSha256) ||
+      !(raw.codex.teamId === null || (typeof raw.codex.teamId === "string" && /^[A-Z0-9]{10}$/u.test(raw.codex.teamId)))) {
+    deny("TRUST_CODEX_INVALID", "Pinned Codex install needs a manifest digest and a signing team (or null for unsigned test doubles).")
   }
   if (!digestPattern.test(raw.codex.sha256) || raw.codex.versionLine !== CODEX_PINNED_VERSION_LINE ||
       !Array.isArray(raw.codex.models) || raw.codex.models.length < 1 ||
@@ -334,7 +342,9 @@ export function normalizeWorkerTrust(raw) {
       sha256: raw.codex.sha256,
       versionLine: raw.codex.versionLine,
       models: Object.freeze([...raw.codex.models]),
-      codexHome: validateAbsolutePath(raw.codex.codexHome, "TRUST_CODEX_INVALID")
+      codexHome: validateAbsolutePath(raw.codex.codexHome, "TRUST_CODEX_INVALID"),
+      installManifestSha256: raw.codex.installManifestSha256,
+      teamId: raw.codex.teamId
     }),
     limits: Object.freeze(limits),
     canaryPaths: Object.freeze(raw.canaryPaths.map((path) => validateAbsolutePath(path, "TRUST_FIELDS_INVALID")))
@@ -402,10 +412,18 @@ export function buildCodexPermissionArgs({ workspacePath, homePath, tmpPath, sta
 
 // Features that act inside the Codex process (outside the per-command seatbelt)
 // or reach other apps. A synthetic code task needs none of them.
+//
+// `code_mode_host` is deliberately NOT disabled. Verified against the installed
+// 0.164.0 CLI with a scripted loopback model: with it disabled the model's only
+// tool (`exec`, JavaScript that composes `exec_command` and `apply_patch`) fails
+// closed and no task can run. With it enabled the nested tools stay confined by
+// the same permission profile (see the scripted-model containment test), and the
+// host's V8 isolate exposes no fetch, require or process. The host binary is part
+// of the pinned install manifest and signing check.
 export const CODEX_DISABLED_FEATURES = Object.freeze([
   "browser_use", "browser_use_external", "browser_use_full_cdp_access", "computer_use",
   "in_app_browser", "hooks", "multi_agent", "plugins", "remote_plugin", "plugin_sharing",
-  "image_generation", "view_image", "code_mode_host", "daemon_auto_start",
+  "image_generation", "view_image", "daemon_auto_start",
   "skill_mcp_dependency_install", "tool_suggest", "skill_search", "goals"
 ])
 
@@ -766,13 +784,99 @@ async function atomicWriteJson(path, value) {
   await rename(temporary, path)
 }
 
-async function readJournal(path) {
+// Ownership and integrity boundary for the worker's own durable state.
+//
+// Trust assumption (explicit): the state directory is private to the worker's OS
+// user. Model-run commands cannot read or write it (the Codex permission profile
+// denies it), and nothing here defends against another process running as the
+// SAME user with the same privileges. What this DOES defend against is a
+// corrupted, truncated, substituted, symlinked, hard-linked or foreign-owned
+// record being believed. Recovery signals processes named by journal records, so
+// every record is authenticated with a per-state-directory key before it may
+// influence a kill, a replay or a lock decision.
+
+const JOURNAL_KEY_FILE = "journal.key"
+const JOURNAL_MAC_DOMAIN = "ppo-trusted-mac-worker-journal-mac-v1\n"
+
+async function assertPrivateOwned(path, kind) {
+  let info
   try {
-    return JSON.parse(await readFile(path, "utf8"))
+    info = await lstat(path)
   } catch (error) {
     if (error?.code === "ENOENT") return null
-    deny("JOURNAL_UNREADABLE", "Journal exists but cannot be read; treating the task as uncertain.")
+    deny("STATE_UNSAFE", "Worker state cannot be inspected.")
   }
+  const uid = typeof process.getuid === "function" ? process.getuid() : null
+  const typeOk = kind === "dir" ? info.isDirectory() : info.isFile() && info.nlink === 1
+  if (info.isSymbolicLink() || !typeOk || (info.mode & 0o077) !== 0 || (uid !== null && info.uid !== uid)) {
+    deny("STATE_UNSAFE", "Worker state must be private, regular and owned by the worker user.")
+  }
+  return info
+}
+
+async function assertStateTreeOwned(trust) {
+  await assertPrivateOwned(trust.stateDir, "dir")
+  await assertPrivateOwned(join(trust.stateDir, "journal"), "dir")
+  await assertPrivateOwned(join(trust.stateDir, "runs"), "dir")
+}
+
+async function loadJournalKey(trust, { create }) {
+  const keyPath = join(trust.stateDir, JOURNAL_KEY_FILE)
+  let info = await assertPrivateOwned(keyPath, "file")
+  if (!info) {
+    if (!create) return null
+    try {
+      const handle = await open(keyPath, "wx", 0o600)
+      try {
+        await handle.writeFile(randomBytes(32).toString("hex"), "utf8")
+        await handle.sync()
+      } finally {
+        await handle.close()
+      }
+    } catch (error) {
+      // A concurrent worker created it first; fall through and read the winner's key.
+      if (error?.code !== "EEXIST") deny("STATE_UNSAFE", "The journal key cannot be created.")
+    }
+  }
+  // The creator may still be writing: wait briefly for the complete key, never accept a partial one.
+  for (let attempt = 0; attempt < 80; attempt += 1) {
+    info = await assertPrivateOwned(keyPath, "file")
+    const text = info ? await readFile(keyPath, "utf8").catch(() => "") : ""
+    if (/^[a-f0-9]{64}$/u.test(text)) return Buffer.from(text, "hex")
+    if (text.length > 0) break // present but malformed: not a race
+    await sleep(25)
+  }
+  deny("JOURNAL_INTEGRITY_FAILED", "Journal key is missing or malformed.")
+}
+
+function recordMac(key, trust, label, record) {
+  const { mac: _discarded, ...body } = record
+  return createHmac("sha256", key)
+    .update(`${JOURNAL_MAC_DOMAIN}${trust.stateDir}\n${label}\n${workerStableStringify(body)}`)
+    .digest("hex")
+}
+
+async function writeSealedRecord(trust, path, label, record) {
+  const key = await loadJournalKey(trust, { create: true })
+  await atomicWriteJson(path, { ...record, mac: recordMac(key, trust, label, record) })
+}
+
+async function readSealedRecord(trust, path, label) {
+  const info = await assertPrivateOwned(path, "file")
+  if (!info) return null
+  let parsed
+  try {
+    parsed = JSON.parse(await readFile(path, "utf8"))
+  } catch {
+    deny("JOURNAL_UNREADABLE", "A worker record exists but cannot be read; treating the task as uncertain.")
+  }
+  const key = await loadJournalKey(trust, { create: false })
+  const mac = typeof parsed?.mac === "string" && /^[a-f0-9]{64}$/u.test(parsed.mac) ? Buffer.from(parsed.mac, "hex") : null
+  if (!key || !mac || !isPlainObject(parsed) || !timingSafeEqual(mac, Buffer.from(recordMac(key, trust, label, parsed), "hex"))) {
+    deny("JOURNAL_INTEGRITY_FAILED", "A worker record failed authentication; refusing to act on it.")
+  }
+  const { mac: _verified, ...body } = parsed
+  return body
 }
 
 function validProcessRecord(record, trust, requestId) {
@@ -782,6 +886,8 @@ function validProcessRecord(record, trust, requestId) {
 }
 
 async function listJournals(trust) {
+  if (!(await assertPrivateOwned(trust.stateDir, "dir"))) return []
+  await assertStateTreeOwned(trust)
   let names
   try {
     names = await readdir(join(trust.stateDir, "journal"))
@@ -791,7 +897,8 @@ async function listJournals(trust) {
   }
   const journals = []
   for (const name of names.filter((entry) => entry.endsWith(".json")).sort()) {
-    const entry = await readJournal(join(trust.stateDir, "journal", name))
+    const label = name.slice(0, -".json".length)
+    const entry = await readSealedRecord(trust, join(trust.stateDir, "journal", name), label)
     if (entry && (!requestIdPattern.test(entry.requestId) || name !== `${entry.requestId}.json` || typeof entry.phase !== "string" ||
         (entry.process && !validProcessRecord(entry.process, trust, entry.requestId)))) {
       deny("JOURNAL_INVALID", "A journal record is malformed; refusing to act on it.")
@@ -803,27 +910,40 @@ async function listJournals(trust) {
 
 const TERMINAL_PHASE = "terminal"
 
+function lockFilePath(trust) {
+  return join(trust.stateDir, "worker.lock")
+}
+
+async function readLock(trust) {
+  return readSealedRecord(trust, lockFilePath(trust), "lock")
+}
+
 async function acquireLock(trust, requestId) {
   await mkdir(trust.stateDir, { recursive: true, mode: 0o700 })
-  const lockPath = join(trust.stateDir, "worker.lock")
+  await assertPrivateOwned(trust.stateDir, "dir")
+  const key = await loadJournalKey(trust, { create: true })
+  const lockPath = lockFilePath(trust)
   const lstart = await processStartTime(process.pid)
   const record = {
     requestId,
     pid: process.pid,
     startToken: lstart ? startToken(process.pid, lstart) : null,
+    retained: false,
     acquiredAt: new Date().toISOString()
   }
   try {
     const handle = await open(lockPath, "wx", 0o600)
     try {
-      await handle.writeFile(JSON.stringify(record), "utf8")
+      await handle.writeFile(JSON.stringify({ ...record, mac: recordMac(key, trust, "lock", record) }), "utf8")
       await handle.sync()
     } finally {
       await handle.close()
     }
   } catch (error) {
     if (error?.code === "EEXIST") {
-      deny("WORKER_BUSY", "Another task holds the single-job lock or a crashed task needs recovery.")
+      const existing = await readLock(trust).catch(() => null)
+      deny(existing?.retained === true ? "RECOVERY_REQUIRED" : "WORKER_BUSY",
+        "Another task holds the single-job lock or a task needs explicit recovery.")
     }
     deny("LOCK_FAILED")
   }
@@ -832,6 +952,13 @@ async function acquireLock(trust, requestId) {
 
 async function releaseLock(lockPath) {
   await unlink(lockPath).catch(() => {})
+}
+
+/** Replace the lock with a retained marker: survivors cannot be ruled out, so nothing else may run. */
+async function retainLock(trust, requestId, reason) {
+  await writeSealedRecord(trust, lockFilePath(trust), "lock", {
+    requestId, pid: null, startToken: null, retained: true, reason, retainedAt: new Date().toISOString()
+  })
 }
 
 // ---------------------------------------------------------------------------
@@ -869,6 +996,87 @@ function validateAssignment(assignment, trust, now) {
   }
   const authorization = verifySyntheticTestAuthorization(assignment.testAuthorization, trust, request, now)
   return { request, authorization, requestHash: remotePayloadDigest(request) }
+}
+
+// ---------------------------------------------------------------------------
+// Pinned install integrity (executable, sibling files and dynamic dependencies)
+
+const MAX_INSTALL_ENTRIES = 32
+const SYSTEM_LIBRARY_PREFIXES = Object.freeze(["/usr/lib/", "/System/Library/"])
+
+/**
+ * Digest of the WHOLE pinned install directory: every entry's relative path,
+ * type, mode and content hash. Symlinks and special files are refused, so a
+ * helper binary, plugin or resource cannot be swapped without changing it.
+ */
+export async function computeInstallManifest(installDir) {
+  const lines = []
+  const files = []
+  const visit = async (dir, depth) => {
+    if (depth > 3) deny("CODEX_INSTALL_UNSAFE", "Pinned install tree is too deep.")
+    for (const name of (await readdir(dir)).sort()) {
+      const path = join(dir, name)
+      const info = await lstat(path)
+      if (lines.length >= MAX_INSTALL_ENTRIES) deny("CODEX_INSTALL_UNSAFE", "Pinned install has too many entries.")
+      const rel = relative(installDir, path)
+      if ((info.mode & 0o022) !== 0) deny("CODEX_INSTALL_UNSAFE", "A pinned install entry is group/world-writable.")
+      if (info.isDirectory()) {
+        lines.push(`d:${rel}:${(info.mode & 0o777).toString(8)}`)
+        await visit(path, depth + 1)
+      } else if (info.isFile()) {
+        lines.push(`f:${rel}:${(info.mode & 0o777).toString(8)}:${sha256(await readFile(path))}`)
+        files.push({ path, executable: (info.mode & 0o111) !== 0 })
+      } else {
+        deny("CODEX_INSTALL_UNSAFE", "A pinned install entry is a symlink or special file.")
+      }
+    }
+  }
+  await visit(installDir, 0)
+  return { digest: sha256Text(lines.join("\n")), files }
+}
+
+async function runSystemTool(tool, args) {
+  try {
+    const { stdout, stderr } = await execFileAsync(tool, args, {
+      env: { PATH: "/usr/bin:/bin", LC_ALL: "C" }, timeout: 60000, encoding: "utf8", maxBuffer: 4 * 1024 * 1024
+    })
+    return { ok: true, text: `${stdout}\n${stderr}` }
+  } catch (error) {
+    return { ok: false, text: `${error?.stdout ?? ""}\n${error?.stderr ?? ""}` }
+  }
+}
+
+/** Every executable in the pin must be signed by the pinned team and link only OS libraries. */
+async function verifyCodeSigningAndDependencies(trust, files) {
+  for (const file of files.filter((entry) => entry.executable)) {
+    const verified = await runSystemTool("/usr/bin/codesign", ["--verify", "--strict", file.path])
+    const detail = await runSystemTool("/usr/bin/codesign", ["-dvv", file.path])
+    if (!verified.ok || !new RegExp(`^TeamIdentifier=${trust.codex.teamId}$`, "mu").test(detail.text)) {
+      deny("CODEX_SIGNATURE_INVALID", "A pinned Codex executable is not validly signed by the pinned team.")
+    }
+    const linked = await runSystemTool("/usr/bin/otool", ["-L", file.path])
+    const rpaths = await runSystemTool("/usr/bin/otool", ["-l", file.path])
+    if (!linked.ok || !rpaths.ok) deny("CODEX_DEPENDENCY_UNVERIFIED", "Dynamic dependencies could not be listed.")
+    assertOnlySystemDependencies(linked.text, rpaths.text)
+  }
+}
+
+/** Pure check used by the signing/dependency gate; exported so it can be exercised without a Mach-O. */
+export function assertOnlySystemDependencies(linkedText, loadCommandsText) {
+  const dependencies = String(linkedText).split("\n").slice(1)
+    .map((line) => /^\s+(\S+)\s+\(/u.exec(line)?.[1]).filter(Boolean)
+  if (dependencies.length === 0 || dependencies.some((dependency) => !SYSTEM_LIBRARY_PREFIXES.some((prefix) => dependency.startsWith(prefix))) ||
+      /\bLC_RPATH\b/u.test(String(loadCommandsText))) {
+    deny("CODEX_DEPENDENCY_UNTRUSTED", "Pinned Codex links a library outside the signed operating system or sets an rpath.")
+  }
+}
+
+async function verifyInstallIntegrity(trust) {
+  const manifest = await computeInstallManifest(dirname(trust.codex.executablePath))
+  if (manifest.digest !== trust.codex.installManifestSha256) {
+    deny("CODEX_INSTALL_MANIFEST_MISMATCH", "The pinned Codex install directory differs from its reviewed manifest.")
+  }
+  if (trust.codex.teamId !== null) await verifyCodeSigningAndDependencies(trust, manifest.files)
 }
 
 async function verifyExecutable(trust) {
@@ -910,6 +1118,7 @@ async function verifyExecutable(trust) {
   if (digest !== trust.codex.sha256) {
     deny("CODEX_EXECUTABLE_MISMATCH")
   }
+  await verifyInstallIntegrity(trust)
   let version
   try {
     const { stdout } = await execFileAsync(trust.codex.executablePath, ["--version"], {
@@ -924,6 +1133,11 @@ async function verifyExecutable(trust) {
   if (version !== trust.codex.versionLine) {
     deny("CODEX_VERSION_MISMATCH")
   }
+}
+
+/** Check-only entry point: verify the pinned install without launching anything. */
+export async function verifyPinnedCodexInstall(trustInput) {
+  await verifyExecutable(ensureTrust(trustInput))
 }
 
 async function assertRealStateDir(stateDir) {
@@ -994,6 +1208,7 @@ function buildResult(base, fields) {
     requestHash: base.requestHash ?? null,
     outcome: fields.outcome,
     code: fields.code,
+    underlyingCode: fields.underlyingCode ?? null,
     retryAllowed: false,
     candidate: fields.candidate ?? null,
     process: fields.process ?? null,
@@ -1084,11 +1299,12 @@ export async function runTrustedMacWorkerOnce(assignment, trustInput, deps = {})
 
   async function advance(phase, patch = {}) {
     Object.assign(journal, patch, { phase })
-    await atomicWriteJson(journalFile, journal)
+    await writeSealedRecord(trust, journalFile, requestId, journal)
     await fault(phase)
   }
 
   let outcome
+  const survivors = { doubt: false }
   try {
     // Re-check duplicates under the lock so concurrent callers cannot both pass.
     const dupe = await findPriorJournal(trust, validated)
@@ -1108,14 +1324,23 @@ export async function runTrustedMacWorkerOnce(assignment, trustInput, deps = {})
     if (error instanceof SimulatedWorkerCrash) {
       throw error // a crash skips cleanup and leaves lock + journal behind
     }
+    survivors.doubt = error?.survivorDoubt === true
     outcome = {
       outcome: "uncertain",
       code: error instanceof TrustedMacWorkerError ? error.code : "WORKER_INTERNAL_ERROR"
     }
   }
 
+  // A detected isolation violation outranks any ordinary stop or failure: a
+  // cancel, timeout or non-zero exit must never hide that the source repository
+  // or a canary changed while the agent ran.
+  outcome = enforceIsolationVerdict(outcome)
+  const retainReason = survivors.doubt ? "TERMINATION_UNVERIFIED" : (RETAIN_LOCK_CODES.has(outcome.code) ? outcome.code : null)
   let result = buildResult(base, outcome)
   try {
+    // The retained marker is written first so a crash or failure here can never
+    // leave a released lock behind a task whose survivors were not ruled out.
+    if (retainReason) await retainLock(trust, requestId, retainReason)
     journal.result = result
     await advance(TERMINAL_PHASE)
   } catch (error) {
@@ -1125,9 +1350,38 @@ export async function runTrustedMacWorkerOnce(assignment, trustInput, deps = {})
     // report a success that cannot be replayed.
     return buildResult(base, { outcome: "uncertain", code: "JOURNAL_PERSIST_FAILED" })
   }
-  await releaseLock(lockPath)
+  if (!retainReason) await releaseLock(lockPath)
   await fault("after_terminal_before_return")
   return result
+}
+
+// Outcomes after which the worker cannot rule out a surviving task process or a
+// breached boundary. They keep the single-job lock until recovery proves otherwise.
+const RETAIN_LOCK_CODES = new Set(["TERMINATION_UNVERIFIED", "ISOLATION_VIOLATION"])
+
+function enforceIsolationVerdict(outcome) {
+  const isolation = outcome?.isolation
+  if (isolation && (isolation.sourceRepositoryUnchanged === false || isolation.canariesUnchanged === false) &&
+      outcome.code !== "TERMINATION_UNVERIFIED") {
+    return { ...outcome, outcome: "uncertain", underlyingCode: outcome.code, code: "ISOLATION_VIOLATION", candidate: null }
+  }
+  return outcome
+}
+
+/** Cancellation, pause or expiry that is already in effect. Cancel outranks pause. */
+async function pendingStop(trust, requestId, deps, now, taskDeadline) {
+  if (now() >= taskDeadline) return { outcome: "failed", code: "AGENT_TIMEOUT" }
+  if (deps.signal?.aborted) return { outcome: "cancelled", code: "TASK_CANCELLED" }
+  let stop = null
+  try {
+    await stat(join(trust.stateDir, "PAUSE"))
+    stop = { outcome: "paused", code: "WORKER_PAUSED" }
+  } catch { /* not paused */ }
+  try {
+    await stat(join(trust.stateDir, `CANCEL-${requestId}`))
+    stop = { outcome: "cancelled", code: "TASK_CANCELLED" }
+  } catch { /* not cancelled */ }
+  return stop
 }
 
 async function assertNotPaused(trust, requestId) {
@@ -1167,13 +1421,15 @@ async function findPriorJournal(trust, validated) {
 }
 
 async function lockHolderAlive(trust) {
+  // A lock that cannot be read or authenticated (for example one being written
+  // at this very moment) must be treated as held, never as free.
   let lock
   try {
-    lock = JSON.parse(await readFile(join(trust.stateDir, "worker.lock"), "utf8"))
+    lock = await readLock(trust)
   } catch {
-    return false
+    return true
   }
-  if (!Number.isInteger(lock.pid) || !lock.startToken) return false
+  if (!lock || lock.retained === true || !Number.isInteger(lock.pid) || !lock.startToken) return false
   const lstart = await processStartTime(lock.pid)
   return lstart !== null && startToken(lock.pid, lstart) === lock.startToken
 }
@@ -1400,8 +1656,8 @@ async function executeTask(context) {
   const ref = `refs/ppo-worker/candidates/${request.requestId}`
   await git(repoPath, ["update-ref", ref, candidateSha, "0000000000000000000000000000000000000000"])
   const isolation = await isolationFor()
-  if (!isolation.canariesUnchanged) {
-    return { ...common, outcome: "uncertain", code: "CANARY_MODIFIED", isolation }
+  if (!isolation.canariesUnchanged || !isolation.sourceRepositoryUnchanged) {
+    return { ...common, outcome: "uncertain", code: "ISOLATION_VIOLATION", isolation }
   }
   return {
     ...common,
@@ -1483,7 +1739,8 @@ async function superviseAgent(context) {
     // Whatever failed after spawn, never leave a live, credentialed agent behind
     // with the lock released. Only a simulated hard crash skips this.
     if (!(error instanceof SimulatedWorkerCrash) && holder.pid) {
-      await terminateGroup(holder.pid)
+      const termination = await terminateGroup(holder.pid)
+      if (!termination.gone) error.survivorDoubt = true
     }
     throw error
   }
@@ -1491,6 +1748,16 @@ async function superviseAgent(context) {
 
 async function superviseAgentCore(context, holder) {
   const { trust, request, authorization, argv, env, prompt, paths, journal, advance, deps, now, fault, taskDeadline, limitsReport } = context
+  // Re-check immediately before launch: a stop that arrived during preparation
+  // must not start a credentialed process that would only be killed again.
+  const early = await pendingStop(trust, request.requestId, deps, now, taskDeadline)
+  if (early) {
+    return {
+      processReport: { pid: null, startToken: null, startedAt: null, cwd: paths.workspace, exitCode: null, signal: null, termination: "not_launched" },
+      evidence: emptyEvidence(),
+      terminal: early
+    }
+  }
   const child = spawn(trust.codex.executablePath, argv, {
     cwd: paths.workspace,
     env,
@@ -1522,14 +1789,11 @@ async function superviseAgentCore(context, holder) {
     signal: null,
     termination: "pending"
   }
-  try {
-    await advance("agent_running", { process: { pid, pgid: pid, startToken: token, lstart, cwd: paths.workspace } })
-  } catch (error) {
-    if (!(error instanceof SimulatedWorkerCrash)) {
-      await terminateGroup(pid) // never leave an unjournalled agent running
-    }
-    throw error
-  }
+  // The prompt is withheld until this record is durable, so the agent has no
+  // task to act on while its process identity is unjournalled. If the write
+  // fails, superviseAgent terminates the group and retains the lock unless the
+  // group is verifiably gone.
+  await advance("agent_running", { process: { pid, pgid: pid, startToken: token, lstart, cwd: paths.workspace } })
 
   const evidence = emptyEvidence()
   const evidenceHandle = await open(paths.evidence, "w", 0o600)
@@ -1597,20 +1861,8 @@ async function superviseAgentCore(context, holder) {
 
   const monitor = setInterval(async () => {
     if (stop) return
-    if (now() >= taskDeadline) {
-      stop = { outcome: "failed", code: "AGENT_TIMEOUT" }
-    } else if (deps.signal?.aborted) {
-      stop = { outcome: "cancelled", code: "TASK_CANCELLED" }
-    } else {
-      try {
-        await stat(join(trust.stateDir, "PAUSE"))
-        stop = { outcome: "paused", code: "WORKER_PAUSED" }
-      } catch { /* not paused */ }
-      try {
-        await stat(join(trust.stateDir, `CANCEL-${request.requestId}`))
-        stop = { outcome: "cancelled", code: "TASK_CANCELLED" }
-      } catch { /* not cancelled */ }
-    }
+    const pending = await pendingStop(trust, request.requestId, deps, now, taskDeadline)
+    if (pending && !stop) stop = pending
   }, POLL_INTERVAL_MS)
 
   let exit
@@ -1683,28 +1935,77 @@ function emptyEvidence() {
 // Explicit recovery (never retries; never reports success)
 
 /**
- * Recover from a crashed worker. Only a process that the journal proves this
- * task started (pid + start-time token + expected cwd) can be terminated, and
- * the recovered task is marked uncertain forever; it is never re-run.
+ * Establish, from evidence only, that no process started for this task is still
+ * alive. There is no operator assertion that can replace this proof: if any step
+ * cannot be completed the answer is "not clear" and the lock stays retained.
+ *
+ * Evidence, in order: a journalled process record is required once the agent
+ * could have been spawned; the recorded leader must still be provably the same
+ * process (pid + start-time token + task workspace) before it is signalled; the
+ * process group must then be verifiably gone; finally no process may hold the
+ * task's private run directory and that scan must itself have succeeded.
  */
-export async function recoverTrustedMacWorker(trustInput, deps = {}) {
+async function proveNoSurvivors(trust, entry) {
+  const spawnPossible = ["agent_launching", "agent_running", "agent_exited", "verifying", TERMINAL_PHASE].includes(entry.phase)
+  let termination = "no_process_recorded"
+  if (!entry.process) {
+    // A spawn that may have happened with no durable record can never be located
+    // later, so this answer is permanent once recorded (the flag survives the
+    // journal turning terminal).
+    if (entry.launchWindowUnrecorded === true || (spawnPossible && entry.phase !== TERMINAL_PHASE)) {
+      return { clear: false, termination: "launch_window_process_unrecorded" }
+    }
+  } else {
+    const pgid = entry.process.pgid ?? entry.process.pid
+    const lstart = await processStartTime(entry.process.pid)
+    const sameProcess = lstart !== null && startToken(entry.process.pid, lstart) === entry.process.startToken
+    const owned = sameProcess && entry.process.cwd === join(trust.stateDir, "runs", entry.requestId, "workspace") &&
+      entry.process.pid === pgid
+    if (owned) {
+      const result = await terminateGroup(pgid)
+      if (!result.gone) return { clear: false, termination: "owned_process_termination_unverified" }
+      termination = "owned_process_terminated"
+    } else if (groupAlive(pgid)) {
+      // Still alive but not provably this task's process: do not signal it and do not clear it.
+      return { clear: false, termination: "group_alive_not_provably_task_owned" }
+    } else {
+      termination = "process_group_gone"
+    }
+  }
+  const runDir = join(trust.stateDir, "runs", entry.requestId)
+  if (existsSync(runDir)) {
+    const holders = await killRunDirectoryHolders(runDir)
+    if (holders.unverified) return { clear: false, termination: `${termination}_run_directory_scan_unverified` }
+  }
+  return { clear: true, termination }
+}
+
+/**
+ * Recover from a crashed or doubtful worker. The recovered task is marked
+ * uncertain forever and never re-run. The single-job lock is released only when
+ * survivors are positively ruled out; a recorded isolation violation is never
+ * cleared by the tool and needs the owner to inspect and remove the lock file.
+ */
+export async function recoverTrustedMacWorker(trustInput) {
   let trust
   try {
     trust = ensureTrust(trustInput)
   } catch (error) {
     return deniedResult(error)
   }
-  const journals = await listJournals(trust).catch(() => null)
-  if (journals === null) return deniedResult(new TrustedMacWorkerError("JOURNAL_UNREADABLE"))
-  const lockPath = join(trust.stateDir, "worker.lock")
-  const incomplete = journals.filter((entry) => entry.phase !== TERMINAL_PHASE)
-  let lock = null
+  let journals
+  let lock
   try {
-    lock = JSON.parse(await readFile(lockPath, "utf8"))
-  } catch { /* no readable lock */ }
+    journals = await listJournals(trust)
+    lock = await readLock(trust)
+  } catch (error) {
+    return deniedResult(error instanceof TrustedMacWorkerError ? error : new TrustedMacWorkerError("JOURNAL_UNREADABLE"))
+  }
+  const lockPath = lockFilePath(trust)
+  const incomplete = journals.filter((entry) => entry.phase !== TERMINAL_PHASE)
 
   // Never recover underneath a live worker.
-  if (lock && Number.isInteger(lock.pid) && lock.pid !== process.pid) {
+  if (lock && lock.retained !== true && Number.isInteger(lock.pid) && lock.pid !== process.pid) {
     const lstart = await processStartTime(lock.pid)
     if (lstart && lock.startToken && startToken(lock.pid, lstart) === lock.startToken) {
       return deniedResult(new TrustedMacWorkerError("WORKER_STILL_RUNNING"))
@@ -1713,67 +2014,48 @@ export async function recoverTrustedMacWorker(trustInput, deps = {}) {
   if (incomplete.length === 0 && !lock) {
     return buildResult({}, { outcome: "denied", code: "NOTHING_TO_RECOVER" })
   }
-  // A lock retained by an earlier recovery means a live agent could not be ruled
-  // out. Only an explicit owner confirmation that no survivors exist releases it.
-  if (lock?.retained === true && deps.confirmNoSurvivors !== true) {
-    return deniedResult(new TrustedMacWorkerError("MANUAL_CHECK_REQUIRED"))
+  if (lock?.retained === true && lock.reason === "ISOLATION_VIOLATION") {
+    return deniedResult(new TrustedMacWorkerError("MANUAL_CHECK_REQUIRED",
+      "A boundary violation was recorded. Inspect the host, then remove the lock file yourself."))
   }
-  let retainLock = false
 
+  const subjects = [...incomplete]
+  let clear = true
+  if (lock?.retained === true) {
+    const retainedEntry = journals.find((entry) => entry.requestId === lock.requestId)
+    if (!retainedEntry) clear = false // a retained lock with no journal to prove anything from
+    else if (retainedEntry.phase === TERMINAL_PHASE) subjects.push(retainedEntry)
+  }
   const recovered = []
-  for (const entry of incomplete) {
-    let termination = ["agent_launching", "agent_running"].includes(entry.phase) && !entry.process
-      ? "launch_window_process_unrecorded_manual_check_required"
-      : "no_process_recorded"
-    if (["agent_launching", "agent_running"].includes(entry.phase) && !entry.process) {
-      retainLock = true // spawned-but-unjournalled agent cannot be located
-    }
-    if (entry.process?.pid && entry.process.startToken) {
-      const lstart = await processStartTime(entry.process.pid)
-      const alive = groupAlive(entry.process.pgid ?? entry.process.pid)
-      const sameProcess = lstart !== null && startToken(entry.process.pid, lstart) === entry.process.startToken
-      // Only a process this task provably started may be touched: the live
-      // process must match the journalled pid, start-time token and workspace,
-      // and the journalled workspace must be this task's own run directory.
-      const owned = sameProcess &&
-        entry.process.cwd === join(trust.stateDir, "runs", entry.requestId, "workspace") &&
-        entry.process.pid === (entry.process.pgid ?? entry.process.pid)
-      if (owned) {
-        const result = await terminateGroup(entry.process.pgid ?? entry.process.pid)
-        termination = result.gone ? "owned_process_terminated" : "owned_process_termination_unverified"
-        if (!result.gone) retainLock = true
-      } else if (alive) {
-        // The group is still alive but the leader is not provably this task's
-        // process (it may have died, leaving descendants, or the pid was reused).
-        termination = "group_alive_not_provably_task_owned_manual_check_required"
-        retainLock = true
-      } else {
-        termination = "process_already_gone"
-      }
-    }
+  for (const entry of subjects) {
+    const proof = await proveNoSurvivors(trust, entry)
+    if (!proof.clear) clear = false
+    if (entry.phase === TERMINAL_PHASE) continue // already terminal; only the proof matters
     const result = buildResult(
       { requestId: entry.requestId, requestHash: entry.requestHash },
       {
         outcome: "uncertain",
         code: "RESTART_RECOVERED_UNCERTAIN",
-        process: entry.process ? { pid: entry.process.pid, startToken: entry.process.startToken, termination } : null
+        process: entry.process ? { pid: entry.process.pid, startToken: entry.process.startToken, termination: proof.termination } : null
       }
     )
     entry.result = result
+    if (!proof.clear && proof.termination === "launch_window_process_unrecorded") entry.launchWindowUnrecorded = true
     entry.phase = TERMINAL_PHASE
-    await atomicWriteJson(journalPath(trust, entry.requestId), entry)
+    await writeSealedRecord(trust, journalPath(trust, entry.requestId), entry.requestId, entry)
     recovered.push(result)
   }
-  if (retainLock) {
-    await writeFile(lockPath, JSON.stringify({ retained: true, pid: null, startToken: null, retainedAt: new Date().toISOString() }), { mode: 0o600 })
+  if (!clear) {
+    await retainLock(trust, lock?.requestId ?? subjects[0]?.requestId ?? "unknown", "SURVIVORS_NOT_RULED_OUT")
   } else {
     await releaseLock(lockPath)
   }
   return Object.freeze({
     schema: TRUSTED_MAC_WORKER_RESULT_SCHEMA,
-    outcome: "recovered",
+    outcome: clear ? "recovered" : "uncertain",
+    code: clear ? "RECOVERED" : "MANUAL_CHECK_REQUIRED",
     recovered,
-    lockRetained: retainLock,
+    lockRetained: !clear,
     authority: WORKER_AUTHORITY
   })
 }

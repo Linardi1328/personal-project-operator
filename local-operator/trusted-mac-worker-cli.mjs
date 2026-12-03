@@ -49,8 +49,10 @@ export async function main(argv, env = process.env) {
     return { result: disabledResult(code), exitCode: code === "WORKER_DISABLED" ? 3 : 2 }
   }
 
-  if (command === "recover" && (argv.length === 1 || (argv.length === 2 && argv[1] === "--confirm-no-survivors"))) {
-    const result = await recoverTrustedMacWorker(trust, { confirmNoSurvivors: argv[1] === "--confirm-no-survivors" })
+  // Recovery takes no flags: there is no operator assertion that can stand in
+  // for evidence that no task process survives.
+  if (command === "recover" && argv.length === 1) {
+    const result = await recoverTrustedMacWorker(trust)
     return { result, exitCode: exitCodeFor(result) }
   }
   if (command === "run" && argv.length === 2 && isAbsolute(assignmentPath ?? "")) {
