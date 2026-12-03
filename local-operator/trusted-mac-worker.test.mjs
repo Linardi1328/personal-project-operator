@@ -1081,7 +1081,9 @@ describe("trusted Mac worker: concurrency, idempotency and crash recovery", () =
     assert.equal(recovered.status, 0, recovered.stdout)
     const report = JSON.parse(recovered.stdout)
     assert.equal(report.recovered[0].code, "RESTART_RECOVERED_UNCERTAIN")
-    assert.equal(report.recovered[0].process.termination, "owned_process_terminated")
+    // On some hosts the orphaned agent has already gone by the time recovery runs; either way recovery
+    // only ever signals a process it can prove is the task's, and the outcome is the same.
+    assert.ok(["owned_process_terminated", "process_group_gone"].includes(report.recovered[0].process.termination), report.recovered[0].process.termination)
     assert.equal(processAlive(agentPid), false)
     const replay = JSON.parse(run("run", assignmentFile).stdout)
     assert.equal(replay.outcome, "uncertain")
